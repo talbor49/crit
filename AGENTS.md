@@ -374,3 +374,8 @@ Always preserve:
 - The current phase of any multi-phase workflow (review, ship, audit)
 - Which worktree you're working in
 </important>
+
+
+## Shared Claude rule files in Codex
+
+Before changing Go files, read `.claude/rules/go.md`. For work under `web/`, read `.claude/rules/frontend-architecture.md`; for JavaScript also read `.claude/rules/frontend-js.md`, and for `web/style.css` or `web/theme.css` also read `.claude/rules/frontend-css.md`. Preserve the original path scopes. These files remain the shared source of truth.
