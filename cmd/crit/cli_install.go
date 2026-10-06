@@ -144,6 +144,9 @@ type integration struct {
 	source string // path inside integrations/ embed
 	dest   string // destination relative to cwd
 	hint   string // usage hint printed after install
+	// opencodeVersion selects files for a specific OpenCode major release.
+	// Zero means the integration file is shared by all supported versions.
+	opencodeVersion int
 	// globalDest, when set together with a non-zero globalDestKind, overrides
 	// dest in global mode (cwd == $HOME). The kind determines how it's
 	// resolved (see globalDestKind).
@@ -155,11 +158,12 @@ var integrationMap = map[string][]integration{
 	"claude-code": {
 		{source: "integrations/claude-code/skills/crit/SKILL.md", dest: ".claude/skills/crit/SKILL.md", hint: "Run /crit in Claude Code to start a review loop"},
 		{source: "integrations/claude-code/skills/crit-cli/SKILL.md", dest: ".claude/skills/crit-cli/SKILL.md", hint: "The crit-cli skill is available to Claude Code agents when needed"},
-		{source: "integrations/claude-code/skills/crit-story/SKILL.md", dest: ".claude/skills/crit-story/SKILL.md", hint: "Run /crit-story in Claude Code to author a story for a diff review"},
+		{source: "integrations/claude-code/skills/crit-story/SKILL.md", dest: ".claude/skills/crit-story/SKILL.md", hint: "Run /crit-story in Claude Code to author a story and continue the review loop"},
 	},
 	"cursor": {
 		{source: "integrations/cursor/skills/crit/SKILL.md", dest: ".cursor/skills/crit/SKILL.md", hint: "Run /crit in Cursor to start a review loop"},
 		{source: "integrations/cursor/skills/crit-cli/SKILL.md", dest: ".cursor/skills/crit-cli/SKILL.md", hint: "The crit-cli skill is available to Cursor agents when needed"},
+		{source: "integrations/cursor/skills/crit-story/SKILL.md", dest: ".cursor/skills/crit-story/SKILL.md", hint: "Run /crit-story in Cursor to author a story and continue the review loop"},
 	},
 	"opencode": {
 		// opencode reads commands from `.opencode/commands/` (project) and
@@ -169,36 +173,46 @@ var integrationMap = map[string][]integration{
 		{source: "integrations/opencode/crit.md", dest: ".opencode/commands/crit.md", globalDest: ".config/opencode/commands/crit.md", globalDestKind: globalDestRelHome, hint: "Run /crit in OpenCode to start a review loop"},
 		// opencode does NOT read ~/.opencode/skills/ globally — redirect to ~/.agents/skills/
 		{source: "integrations/opencode/skills/crit-cli/SKILL.md", dest: ".opencode/skills/crit-cli/SKILL.md", globalDest: ".agents/skills/crit-cli/SKILL.md", globalDestKind: globalDestRelHome, hint: "The crit-cli skill is available to OpenCode agents when needed"},
-		// Plugin files auto-loaded from project `.opencode/plugins/` or global
-		// `~/.config/opencode/plugins/`. Injects sharing instructions by default
-		// (share_url defaults to https://crit.md); docs cover how to disable.
-		// Also toasts when the agent starts a blocking crit wait.
-		{source: "integrations/opencode/plugin/crit.ts", dest: ".opencode/plugins/crit.ts", globalDest: ".config/opencode/plugins/crit.ts", globalDestKind: globalDestRelHome},
-		// Helper (not a plugin entrypoint) — kept under plugins/lib so OpenCode
-		// does not auto-load it as a separate plugin module.
-		{source: "integrations/opencode/plugin/lib/crit-wait-notify.js", dest: ".opencode/plugins/lib/crit-wait-notify.js", globalDest: ".config/opencode/plugins/lib/crit-wait-notify.js", globalDestKind: globalDestRelHome},
+		{source: "integrations/opencode/crit-story.md", dest: ".opencode/commands/crit-story.md", globalDest: ".config/opencode/commands/crit-story.md", globalDestKind: globalDestRelHome, hint: "Run /crit-story in OpenCode to author a story and continue the review loop"},
+		{source: "integrations/opencode/skills/crit-story/SKILL.md", dest: ".opencode/skills/crit-story/SKILL.md", globalDest: ".agents/skills/crit-story/SKILL.md", globalDestKind: globalDestRelHome, hint: "The crit-story skill is available to OpenCode agents when needed"},
+		// OpenCode V1 plugin and helper. V2 uses a package-shaped directory so
+		// its server and TUI entrypoints can be discovered together.
+		{source: "integrations/opencode/plugin/crit.ts", dest: ".opencode/plugins/crit.ts", globalDest: ".config/opencode/plugins/crit.ts", globalDestKind: globalDestRelHome, opencodeVersion: 1},
+		// Helper (not a plugin entrypoint) for the V1 plugin.
+		{source: "integrations/opencode/plugin/lib/crit-wait-notify.js", dest: ".opencode/plugins/lib/crit-wait-notify.js", globalDest: ".config/opencode/plugins/lib/crit-wait-notify.js", globalDestKind: globalDestRelHome, opencodeVersion: 1},
+		{source: "integrations/opencode/v2/crit/index.ts", dest: ".opencode/plugins/crit/index.ts", globalDest: ".config/opencode/plugins/crit/index.ts", globalDestKind: globalDestRelHome, opencodeVersion: 2},
+		{source: "integrations/opencode/v2/crit/tui.ts", dest: ".opencode/plugins/crit/tui.ts", globalDest: ".config/opencode/plugins/crit/tui.ts", globalDestKind: globalDestRelHome, opencodeVersion: 2},
+		{source: "integrations/opencode/v2/crit/lib/crit-rpc.ts", dest: ".opencode/plugins/crit/lib/crit-rpc.ts", globalDest: ".config/opencode/plugins/crit/lib/crit-rpc.ts", globalDestKind: globalDestRelHome, opencodeVersion: 2},
+		{source: "integrations/opencode/v2/crit/lib/crit-wait-notify.js", dest: ".opencode/plugins/crit/lib/crit-wait-notify.js", globalDest: ".config/opencode/plugins/crit/lib/crit-wait-notify.js", globalDestKind: globalDestRelHome, opencodeVersion: 2},
 	},
 	"windsurf": {
 		{source: "integrations/windsurf/crit.md", dest: ".windsurf/workflows/crit.md", globalDest: ".codeium/windsurf/global_workflows/crit.md", globalDestKind: globalDestRelHome, hint: "Run /crit in Windsurf to start a review loop"},
 		{source: "integrations/windsurf/skills/crit-cli/SKILL.md", dest: ".windsurf/skills/crit-cli/SKILL.md", globalDest: ".codeium/windsurf/skills/crit-cli/SKILL.md", globalDestKind: globalDestRelHome, hint: "The crit-cli skill is available to Windsurf agents when needed"},
+		{source: "integrations/windsurf/crit-story.md", dest: ".windsurf/workflows/crit-story.md", globalDest: ".codeium/windsurf/global_workflows/crit-story.md", globalDestKind: globalDestRelHome, hint: "Run /crit-story in Windsurf to author a story and continue the review loop"},
+		{source: "integrations/windsurf/skills/crit-story/SKILL.md", dest: ".windsurf/skills/crit-story/SKILL.md", globalDest: ".codeium/windsurf/skills/crit-story/SKILL.md", globalDestKind: globalDestRelHome, hint: "The crit-story skill is available to Windsurf agents when needed"},
 	},
 	"github-copilot": {
 		// Copilot does NOT read ~/.github/skills/ globally — redirect to ~/.agents/skills/
 		{source: "integrations/github-copilot/skills/crit/SKILL.md", dest: ".github/skills/crit/SKILL.md", globalDest: ".agents/skills/crit/SKILL.md", globalDestKind: globalDestRelHome, hint: "Run /crit in GitHub Copilot to start a review loop"},
 		{source: "integrations/github-copilot/skills/crit-cli/SKILL.md", dest: ".github/skills/crit-cli/SKILL.md", globalDest: ".agents/skills/crit-cli/SKILL.md", globalDestKind: globalDestRelHome, hint: "The crit-cli skill is available to GitHub Copilot agents when needed"},
+		{source: "integrations/github-copilot/skills/crit-story/SKILL.md", dest: ".github/skills/crit-story/SKILL.md", globalDest: ".agents/skills/crit-story/SKILL.md", globalDestKind: globalDestRelHome, hint: "Run /crit-story in GitHub Copilot to author a story and continue the review loop"},
 	},
 	"cline": {
 		{source: "integrations/cline/crit.md", dest: ".clinerules/workflows/crit.md", globalDest: ".cline/data/workflows/crit.md", globalDestKind: globalDestRelHome, hint: "Run /crit.md in Cline to start a review loop"},
 		{source: "integrations/cline/skills/crit-cli/SKILL.md", dest: ".cline/skills/crit-cli/SKILL.md", globalDest: ".cline/skills/crit-cli/SKILL.md", globalDestKind: globalDestRelHome, hint: "The crit-cli skill is available to Cline agents when needed"},
+		{source: "integrations/cline/crit-story.md", dest: ".clinerules/workflows/crit-story.md", globalDest: ".cline/data/workflows/crit-story.md", globalDestKind: globalDestRelHome, hint: "Run /crit-story in Cline to author a story and continue the review loop"},
+		{source: "integrations/cline/skills/crit-story/SKILL.md", dest: ".cline/skills/crit-story/SKILL.md", globalDest: ".cline/skills/crit-story/SKILL.md", globalDestKind: globalDestRelHome, hint: "The crit-story skill is available to Cline agents when needed"},
 	},
 	"codex": {
 		{source: "integrations/codex/skills/crit/SKILL.md", dest: ".agents/skills/crit/SKILL.md", hint: "Use $crit in Codex to start a review loop"},
 		{source: "integrations/codex/skills/crit-cli/SKILL.md", dest: ".agents/skills/crit-cli/SKILL.md", hint: "The crit-cli skill is available to Codex agents when needed"},
+		{source: "integrations/codex/skills/crit-story/SKILL.md", dest: ".agents/skills/crit-story/SKILL.md", hint: "Use $crit-story in Codex to author a story and continue the review loop"},
 	},
 	"codex-plugin": {
 		{source: "integrations/codex/plugin/crit/.codex-plugin/plugin.json", dest: "plugins/crit/.codex-plugin/plugin.json", globalDest: ".codex/plugins/crit/.codex-plugin/plugin.json", globalDestKind: globalDestRelHome, hint: "The Crit plugin is registered in the local Codex plugin marketplace"},
 		{source: "integrations/codex/plugin/crit/skills/crit/SKILL.md", dest: "plugins/crit/skills/crit/SKILL.md", globalDest: ".codex/plugins/crit/skills/crit/SKILL.md", globalDestKind: globalDestRelHome, hint: "The plugin-packaged crit skill is available to Codex as $crit:crit"},
 		{source: "integrations/codex/plugin/crit/skills/crit-cli/SKILL.md", dest: "plugins/crit/skills/crit-cli/SKILL.md", globalDest: ".codex/plugins/crit/skills/crit-cli/SKILL.md", globalDestKind: globalDestRelHome, hint: "The plugin-packaged crit-cli skill is available to Codex agents when needed"},
+		{source: "integrations/codex/plugin/crit/skills/crit-story/SKILL.md", dest: "plugins/crit/skills/crit-story/SKILL.md", globalDest: ".codex/plugins/crit/skills/crit-story/SKILL.md", globalDestKind: globalDestRelHome, hint: "The plugin-packaged crit-story skill is available to Codex as $crit-story"},
 		{source: "integrations/codex/plugin/crit/hooks/hooks.json", dest: "plugins/crit/hooks/hooks.json", globalDest: ".codex/plugins/crit/hooks/hooks.json", globalDestKind: globalDestRelHome, hint: "The Crit plugin includes a Codex Stop hook for proposed-plan review"},
 	},
 	"qwen": {
@@ -206,6 +220,7 @@ var integrationMap = map[string][]integration{
 		// same shape both modes, so no globalDest redirect is needed.
 		{source: "integrations/qwen/skills/crit/SKILL.md", dest: ".qwen/skills/crit/SKILL.md", hint: "Run /crit in Qwen Code to start a review loop"},
 		{source: "integrations/qwen/skills/crit-cli/SKILL.md", dest: ".qwen/skills/crit-cli/SKILL.md", hint: "The crit-cli skill is available to Qwen Code agents when needed"},
+		{source: "integrations/qwen/skills/crit-story/SKILL.md", dest: ".qwen/skills/crit-story/SKILL.md", hint: "Run /crit-story in Qwen Code to author a story and continue the review loop"},
 	},
 	"pi": {
 		// Pi auto-discovers skills in both .pi/skills/ (project-local) and
@@ -213,6 +228,7 @@ var integrationMap = map[string][]integration{
 		// globalDest redirects the global install to the agent/skills path.
 		{source: "integrations/pi/skills/crit/SKILL.md", dest: ".pi/skills/crit/SKILL.md", globalDest: ".pi/agent/skills/crit/SKILL.md", globalDestKind: globalDestRelHome, hint: "Run /skill:crit in Pi to start a review loop"},
 		{source: "integrations/pi/skills/crit-cli/SKILL.md", dest: ".pi/skills/crit-cli/SKILL.md", globalDest: ".pi/agent/skills/crit-cli/SKILL.md", globalDestKind: globalDestRelHome, hint: "The crit-cli skill is available to Pi agents when needed"},
+		{source: "integrations/pi/skills/crit-story/SKILL.md", dest: ".pi/skills/crit-story/SKILL.md", globalDest: ".pi/agent/skills/crit-story/SKILL.md", globalDestKind: globalDestRelHome, hint: "Run /skill:crit-story in Pi to author a story and continue the review loop"},
 	},
 	"hermes": {
 		// Hermes only auto-discovers skills under HERMES_HOME (default ~/.hermes/skills/).
@@ -220,10 +236,13 @@ var integrationMap = map[string][]integration{
 		// ~/.hermes/config.yaml — surfaced via the hint below.
 		{source: "integrations/hermes/skills/crit/SKILL.md", dest: ".hermes/skills/crit/SKILL.md", globalDest: ".hermes/skills/crit/SKILL.md", globalDestKind: globalDestRelHome, hint: "Run /crit in Hermes to start a review loop"},
 		{source: "integrations/hermes/skills/crit-cli/SKILL.md", dest: ".hermes/skills/crit-cli/SKILL.md", globalDest: ".hermes/skills/crit-cli/SKILL.md", globalDestKind: globalDestRelHome, hint: "The crit-cli skill is available to Hermes agents when needed"},
+		{source: "integrations/hermes/skills/crit-story/SKILL.md", dest: ".hermes/skills/crit-story/SKILL.md", globalDest: ".hermes/skills/crit-story/SKILL.md", globalDestKind: globalDestRelHome, hint: "Run /crit-story in Hermes to author a story and continue the review loop"},
 	},
 	"gemini": {
 		{source: "integrations/gemini/skills/crit-cli/SKILL.md", dest: ".gemini/skills/crit-cli/SKILL.md", globalDest: ".gemini/skills/crit-cli/SKILL.md", globalDestKind: globalDestRelHome, hint: "The crit-cli skill is available to Gemini CLI agents when needed"},
 		{source: "integrations/gemini/commands/crit.toml", dest: ".gemini/commands/crit.toml", globalDest: ".gemini/commands/crit.toml", globalDestKind: globalDestRelHome, hint: "Run /crit in Gemini CLI to start a review loop"},
+		{source: "integrations/gemini/skills/crit-story/SKILL.md", dest: ".gemini/skills/crit-story/SKILL.md", globalDest: ".gemini/skills/crit-story/SKILL.md", globalDestKind: globalDestRelHome, hint: "The crit-story skill is available to Gemini CLI agents when needed"},
+		{source: "integrations/gemini/commands/crit-story.toml", dest: ".gemini/commands/crit-story.toml", globalDest: ".gemini/commands/crit-story.toml", globalDestKind: globalDestRelHome, hint: "Run /crit-story in Gemini CLI to author a story and continue the review loop"},
 		{source: "integrations/gemini/hooks/policy.toml", dest: ".gemini/policies/crit.toml", globalDest: ".gemini/policies/crit.toml", globalDestKind: globalDestRelHome, hint: "The crit policy allows exit_plan_mode without confirmation"},
 	},
 	"grok": {
@@ -231,6 +250,7 @@ var integrationMap = map[string][]integration{
 		// Same shape in both cases, so no globalDest redirect is needed.
 		{source: "integrations/grok/skills/crit/SKILL.md", dest: ".grok/skills/crit/SKILL.md", hint: "Run /crit in Grok to start a review loop"},
 		{source: "integrations/grok/skills/crit-cli/SKILL.md", dest: ".grok/skills/crit-cli/SKILL.md", hint: "The crit-cli skill is available to Grok agents when needed"},
+		{source: "integrations/grok/skills/crit-story/SKILL.md", dest: ".grok/skills/crit-story/SKILL.md", hint: "Run /crit-story in Grok to author a story and continue the review loop"},
 	},
 	"ampcode": {
 		// Amp discovers project skills in .agents/skills/ and global skills in
@@ -238,6 +258,7 @@ var integrationMap = map[string][]integration{
 		// Different paths between modes, so globalDest redirects the global install.
 		{source: "integrations/ampcode/skills/crit/SKILL.md", dest: ".agents/skills/crit/SKILL.md", globalDest: ".config/agents/skills/crit/SKILL.md", globalDestKind: globalDestRelHome, hint: "Ask Amp to use crit to start a review loop"},
 		{source: "integrations/ampcode/skills/crit-cli/SKILL.md", dest: ".agents/skills/crit-cli/SKILL.md", globalDest: ".config/agents/skills/crit-cli/SKILL.md", globalDestKind: globalDestRelHome, hint: "The crit-cli skill is available to Amp agents when needed"},
+		{source: "integrations/ampcode/skills/crit-story/SKILL.md", dest: ".agents/skills/crit-story/SKILL.md", globalDest: ".config/agents/skills/crit-story/SKILL.md", globalDestKind: globalDestRelHome, hint: "Ask Amp to use crit-story to author a story and continue the review loop"},
 	},
 }
 
@@ -401,10 +422,35 @@ func installIntegration(name string, force bool) error {
 		}
 		return errors.New(strings.TrimRight(b.String(), "\n"))
 	}
-
 	cwd := mustGetwd()
 	home, _ := os.UserHomeDir()
 	global := isGlobalInstall(cwd, home)
+	opencodeMajor := 1
+	opencodeVersion := ""
+	if name == "opencode" {
+		opencodeMajor, opencodeVersion = opencodeVersionInfo()
+		files = opencodeIntegrationFiles(opencodeMajor)
+		// Check the other major version's files first (read-only), so a
+		// modified file refuses the install before any package.json write or
+		// package-manager run. Then install V2's SDK before removing an
+		// existing V1 plugin: a package-manager failure must not leave the
+		// user with no working plugin.
+		stale, err := findStaleOpencodePluginFiles(global, home, opencodeMajor, force)
+		if err != nil {
+			return err
+		}
+		if opencodeMajor == 2 && opencodeVersion != "" {
+			if err := installOpencodePluginDependency(opencodePluginPackagePath(global, home), opencodeVersion, force); err != nil {
+				return err
+			}
+		}
+		if err := removeStaleOpencodePluginFiles(stale); err != nil {
+			return err
+		}
+		if opencodeMajor == 2 {
+			removeOpencodePluginEntry(opencodeConfigPath(global, home), opencodePluginEntry(global))
+		}
+	}
 
 	var hints []string
 	codexMarketplaceName := ""
@@ -438,15 +484,17 @@ func installIntegration(name string, force bool) error {
 		installGeminiSettings(settingsPath, force)
 	}
 	if name == "opencode" {
-		if err := installOpencodePluginEntry(opencodeConfigPath(global, home), opencodePluginEntry(global), force); err != nil {
-			fmt.Fprintf(os.Stderr, "Warning: could not register plugin in opencode config: %v\n", err)
+		if opencodeMajor == 1 {
+			if err := installOpencodePluginEntry(opencodeConfigPath(global, home), opencodePluginEntry(global), force); err != nil {
+				fmt.Fprintf(os.Stderr, "Warning: could not register plugin in opencode config: %v\n", err)
+			}
 		}
 	}
 	if name == "codex-plugin" {
 		if err := installCodexPluginActivation(global, home, codexMarketplaceName); err != nil {
 			return err
 		}
-		hints = append(hints, fmt.Sprintf("The Crit Codex plugin is enabled as crit@%s", codexMarketplaceName))
+		hints = append(hints, "The Crit Codex plugin is enabled as crit@"+codexMarketplaceName)
 	}
 	if name == "hermes" && !global {
 		fmt.Println()
@@ -529,6 +577,90 @@ func installOneFile(f integration, dest string, force bool) {
 		os.Exit(1)
 	}
 	fmt.Printf("  Installed: %s\n", dest)
+}
+
+// previousOpencodePluginHashes lists SHA-256 hashes of OpenCode plugin files
+// shipped by earlier crit releases. A file that matches one of them was
+// written by crit and not edited, so migration may remove it without --force.
+// Add the old hash here whenever a release changes one of these sources.
+var previousOpencodePluginHashes = map[string][]string{
+	"integrations/opencode/plugin/crit.ts": {
+		"e95e8b813b4ca0f87d3bb385faad519d13cd826d2f1cedd0ae58080df8820466", // v0.13.0 - v0.15.3
+		"139a1798dcda408520696f02981569f3188688d8995c77421f66506416fc0115", // v0.15.4 - v0.18.1
+		"bbb6b53ead31f811b46c51055e4c225536f91f52a4eca1667b7e14d600e30958", // v0.18.2 - v0.21.0
+	},
+	"integrations/opencode/plugin/lib/crit-wait-notify.js": {
+		"95f4b82ebfc9ee60b2595bda3a260069aa6f34edea6c5b9eb9b503b7c6a58edb", // v0.18.2 - v0.21.0
+	},
+}
+
+// isUnmodifiedOpencodePlugin reports whether data matches the embedded source
+// or a version of it shipped by an earlier release.
+func isUnmodifiedOpencodePlugin(source string, data []byte) (bool, error) {
+	embedded, err := integrationsFS.ReadFile(source)
+	if err != nil {
+		return false, fmt.Errorf("reading embedded OpenCode plugin %s: %w", source, err)
+	}
+	if string(data) == string(embedded) {
+		return true, nil
+	}
+	hash := computeFileHash(data)
+	for _, h := range previousOpencodePluginHashes[source] {
+		if hash == h {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+type staleOpencodePlugin struct {
+	path    string
+	version int
+}
+
+// findStaleOpencodePluginFiles returns the other major version's Crit plugin
+// files that exist on disk. It does not change anything. Modified files
+// return an error unless force is set, so migration does not discard user
+// changes. Leaving both versions in an auto-load directory can make OpenCode
+// load incompatible implementations together.
+func findStaleOpencodePluginFiles(global bool, home string, major int, force bool) ([]staleOpencodePlugin, error) {
+	var stale []staleOpencodePlugin
+	for _, f := range integrationMap["opencode"] {
+		if f.opencodeVersion == 0 || f.opencodeVersion == major {
+			continue
+		}
+		dest := destFor(f, global, home, "opencode")
+		data, err := os.ReadFile(dest)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("checking old OpenCode v%d plugin %s: %w", f.opencodeVersion, dest, err)
+		}
+		if !force {
+			unmodified, err := isUnmodifiedOpencodePlugin(f.source, data)
+			if err != nil {
+				return nil, err
+			}
+			if !unmodified {
+				return nil, fmt.Errorf("%s contains a modified OpenCode v%d Crit plugin; remove it or rerun with --force before installing v%d", dest, f.opencodeVersion, major)
+			}
+		}
+		stale = append(stale, staleOpencodePlugin{path: dest, version: f.opencodeVersion})
+	}
+	return stale, nil
+}
+
+// removeStaleOpencodePluginFiles deletes files found by
+// findStaleOpencodePluginFiles.
+func removeStaleOpencodePluginFiles(stale []staleOpencodePlugin) error {
+	for _, f := range stale {
+		if err := os.Remove(f.path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("removing old OpenCode v%d plugin %s: %w", f.version, f.path, err)
+		}
+		fmt.Printf("  Removed:   %s (OpenCode v%d plugin)\n", f.path, f.version)
+	}
+	return nil
 }
 
 func codexPluginMarketplacePath(global bool, home string) string {
@@ -1013,7 +1145,7 @@ func installCodexPluginActivation(global bool, home, marketplaceName string) err
 	fmt.Printf("  Installed: %s\n", cacheRoot)
 
 	configPath := filepath.Join(codexRoot, "config.toml")
-	if err := installCodexPluginConfig(configPath, fmt.Sprintf("crit@%s", marketplaceName)); err != nil {
+	if err := installCodexPluginConfig(configPath, "crit@"+marketplaceName); err != nil {
 		return err
 	}
 	return nil

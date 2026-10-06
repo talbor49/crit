@@ -1,5 +1,5 @@
 import { test, expect } from '@playwright/test';
-import { clearAllComments, loadPage } from './helpers';
+import { clearAllComments, loadPage, fileHeader, goSection, openLineComment, reviewScroller } from './helpers';
 
 // ============================================================
 // File Tree Panel — Git Mode
@@ -14,11 +14,86 @@ test.describe('File Tree — Git Mode', () => {
     await expect(panel).toBeVisible();
   });
 
+  test('header toggle hides and restores the file tree', async ({ page }) => {
+    const panel = page.locator('#fileTreePanel');
+    const toggle = page.locator('#fileTreeToggle');
+    await expect(panel).toBeVisible();
+
+    await toggle.click();
+    await expect(panel).toBeHidden();
+    await expect(page.locator('#fileTreeResizer')).toBeHidden();
+    await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+
+    // Collapsed state survives a reload (persisted in the crit-settings cookie).
+    await loadPage(page);
+    await expect(page.locator('#fileTreePanel')).toBeHidden();
+
+    await page.locator('#fileTreeToggle').click();
+    await expect(page.locator('#fileTreePanel')).toBeVisible();
+  });
+
+  test('collapsed tree stays left-anchored and expands into freed space', async ({ page }) => {
+    const openBox = (await page.locator('.main-content').boundingBox())!;
+
+    await page.locator('#fileTreeToggle').click();
+    await expect(page.locator('#fileTreePanel')).toBeHidden();
+
+    // Content expands into the vacated sidebar: left edge moves left (not
+    // toward center), width grows. toPass() lets the slide transition settle.
+    await expect(async () => {
+      const layout = await page.locator('.main-layout').boundingBox();
+      const main = await page.locator('.main-content').boundingBox();
+      if (!layout || !main) throw new Error('missing layout boxes');
+      expect(main.width).toBeGreaterThan(openBox.width - 1);
+      expect(main.x).toBeLessThan(openBox.x - 10);
+      const left = main.x - layout.x;
+      expect(left).toBeLessThan(2);
+      // No equal gutters — spare space (if any) is on the right only.
+      const right = (layout.x + layout.width) - (main.x + main.width);
+      expect(right).toBeGreaterThanOrEqual(left - 1);
+    }).toPass();
+  });
+
+  test('b toggles the file tree', async ({ page }) => {
+    const panel = page.locator('#fileTreePanel');
+    await expect(panel).toBeVisible();
+    await page.locator('body').press('b');
+    await expect(panel).toBeHidden();
+    await page.locator('body').press('b');
+    await expect(panel).toBeVisible();
+  });
+
+  test('b is a no-op when the toggle is CSS-hidden (mobile)', async ({ page }) => {
+    const panel = page.locator('#fileTreePanel');
+    await expect(panel).toBeVisible();
+    await page.setViewportSize({ width: 375, height: 812 });
+    await expect(page.locator('#fileTreeToggle')).toBeHidden();
+    await page.locator('body').press('b');
+    // Mobile already hides the tree via CSS; ensure we did not write a
+    // collapsed cookie that would stick after restoring desktop width.
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await expect(page.locator('#fileTreePanel')).toBeVisible();
+    await expect(page.locator('body')).not.toHaveClass(/file-tree-collapsed/);
+  });
+
+  test('collapsed file-tree resizer is not tabbable', async ({ page }) => {
+    await page.locator('#fileTreeToggle').click();
+    await expect(page.locator('#fileTreePanel')).toBeHidden();
+    await expect(page.locator('#fileTreeResizer')).toHaveCSS('visibility', 'hidden');
+    const focused = await page.evaluate(() => {
+      const r = document.getElementById('fileTreeResizer');
+      if (!r) return 'missing';
+      r.focus();
+      return document.activeElement === r ? 'focused' : 'skipped';
+    });
+    expect(focused).toBe('skipped');
+  });
+
   test('file tree lists all files from the session', async ({ page }) => {
-    // Git fixture has: plan.md, server.go, handler.js, deleted.txt, routes.go, legacy.go (committed)
-    // + utils.go, login.feature (staged), config.yaml (untracked) = 9 total
+    // Git fixture has: plan.md, skill.md, server.go, handler.js, deleted.txt, routes.go, legacy.go (committed)
+    // + utils.go, login.feature (staged), config.yaml (untracked) = 10 total
     const treeFiles = page.locator('.tree-file');
-    await expect(treeFiles).toHaveCount(9);
+    await expect(treeFiles).toHaveCount(10);
   });
 
   test('file tree shows correct file names', async ({ page }) => {
@@ -36,7 +111,7 @@ test.describe('File Tree — Git Mode', () => {
   test('file tree header shows file count', async ({ page }) => {
     const stats = page.locator('#fileTreeStats');
     await expect(stats).toBeVisible();
-    await expect(stats).toContainText('9');
+    await expect(stats).toContainText('10');
   });
 
   test('file tree header shows addition stats', async ({ page }) => {
@@ -59,13 +134,14 @@ test.describe('File Tree — Git Mode', () => {
     });
     await treeFile.click();
 
-    const section = page.locator('#file-section-handler\\.js');
-    await expect(section).toBeInViewport();
+    await expect(fileHeader(page, 'handler.js')).toBeInViewport();
   });
 
   test('clicking a file in tree scrolls its header to the top of viewport', async ({ page }) => {
-    // Scroll to the bottom so we need to scroll back up
-    await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
+    // Scroll to the bottom so we need to scroll back up. CodeView scrolls
+    // #filesContainer, not the window.
+    await reviewScroller(page).evaluate(el => { el.scrollTop = el.scrollHeight; });
+    await expect(fileHeader(page, 'plan.md')).not.toBeInViewport();
 
     // Click the first file (plan.md) in the tree
     const treeFile = page.locator('.tree-file', {
@@ -74,8 +150,7 @@ test.describe('File Tree — Git Mode', () => {
     await treeFile.click();
 
     // The file header should be near the top of the viewport (below the sticky header)
-    const section = page.locator('.file-section').filter({ hasText: 'plan.md' });
-    const header = section.locator('.file-header');
+    const header = fileHeader(page, 'plan.md');
     await expect(async () => {
       const box = await header.boundingBox();
       expect(box).toBeTruthy();
@@ -110,9 +185,9 @@ test.describe('File Tree — Git Mode', () => {
   });
 
   test('file status icons have correct classes', async ({ page }) => {
-    // plan.md, handler.js, login.feature, and config.yaml (untracked) are added
+    // plan.md, skill.md, handler.js, login.feature, and config.yaml (untracked) are added
     const addedIcons = page.locator('.tree-file-status-icon.added');
-    await expect(addedIcons).toHaveCount(4);
+    await expect(addedIcons).toHaveCount(5);
 
     // server.go, routes.go, legacy.go, and utils.go (staged modification) are modified
     const modifiedIcons = page.locator('.tree-file-status-icon.modified');
@@ -140,12 +215,10 @@ test.describe('File Tree Comment Badges — Git Mode', () => {
 
   test('comment badge appears after adding a comment', async ({ page }) => {
     // Add a comment on server.go (diff file)
-    const section = page.locator('#file-section-server\\.go');
-    const additionSide = section.locator('.diff-split-side.addition').first();
-    await additionSide.hover();
-    await additionSide.locator('.diff-comment-btn').click();
-    await page.locator('.comment-form textarea').fill('Badge test');
-    await page.locator('.comment-form .btn-primary').click();
+    const section = await goSection(page);
+    const form = await openLineComment(page, section, 1);
+    await form.locator('textarea').fill('Badge test');
+    await form.locator('.btn-primary').click();
     await expect(section.locator('.comment-card')).toBeVisible();
 
     // Tree should now show a badge on server.go
@@ -159,12 +232,10 @@ test.describe('File Tree Comment Badges — Git Mode', () => {
 
   test('comment badge updates when comment is deleted', async ({ page }) => {
     // Add a comment on server.go
-    const section = page.locator('#file-section-server\\.go');
-    const additionSide = section.locator('.diff-split-side.addition').first();
-    await additionSide.hover();
-    await additionSide.locator('.diff-comment-btn').click();
-    await page.locator('.comment-form textarea').fill('Badge delete test');
-    await page.locator('.comment-form .btn-primary').click();
+    const section = await goSection(page);
+    const form = await openLineComment(page, section, 1);
+    await form.locator('textarea').fill('Badge delete test');
+    await form.locator('.btn-primary').click();
     await expect(section.locator('.comment-card')).toBeVisible();
 
     // Verify badge exists

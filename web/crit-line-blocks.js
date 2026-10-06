@@ -1,5 +1,5 @@
 // crit-line-blocks.js — Line block building for markdown and code files.
-// Dependencies: window.crit.commentCardHelpers.escapeHtml, window.hljs
+// Dependencies: window.crit.commentCardHelpers.escapeHtml, window.crit.codeHighlight
 (function () {
   'use strict';
 
@@ -7,7 +7,11 @@
   var escapeHtml = (typeof window !== 'undefined' && window.crit && window.crit.commentCardHelpers)
     ? window.crit.commentCardHelpers.escapeHtml
     : function(s) { return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); };
-  var hljs = (typeof window !== 'undefined') ? window.hljs : null;
+  // Shiki via Pierre's shared highlighter; fence grammars are preloaded by the
+  // caller (codeHighlight.prime), otherwise fences render as plain text.
+  function codeHighlight() {
+    return (typeof window !== 'undefined' && window.crit && window.crit.codeHighlight) || null;
+  }
 
   function slugifyHeading(text) {
     return text
@@ -17,52 +21,21 @@
       .replace(/^-+|-+$/g, '');
   }
 
-  // Split highlighted HTML into per-line strings, preserving open spans across lines.
-  function splitHighlightedCode(html) {
-    var result = [];
-    var openSpans = [];
-    var lines = html.split('\n');
-    for (var i = 0; i < lines.length; i++) {
-      var prefix = openSpans.map(function(s) { return s; }).join('');
-      var line = lines[i];
-      var fullLine = prefix + line;
+  // Turn valid document frontmatter into a YAML fence without shifting maps.
+  // Callers retain the original content for source line display.
+  function rewriteFrontmatterAsYamlFence(content) {
+    var lines = content.split('\n');
+    if (!/^\uFEFF?---[ \t]*\r?$/.test(lines[0])) return content;
 
-      // Track open/close spans
-      var opens = line.match(/<span[^>]*>/g) || [];
-      var closes = line.match(/<\/span>/g) || [];
-      for (var oi = 0; oi < opens.length; oi++) openSpans.push(opens[oi]);
-      for (var ci = 0; ci < closes.length; ci++) openSpans.pop();
-
-      // Close any open spans at end of line
-      var suffix = '';
-      for (var si = 0; si < openSpans.length; si++) suffix += '</span>';
-      result.push(fullLine + suffix);
-    }
-    return result;
-  }
-
-  // Build line blocks for code files in file mode (document view)
-  function buildCodeLineBlocks(file) {
-    var lines = file.content.split('\n');
-    var blocks = [];
-    for (var i = 0; i < lines.length; i++) {
-      var lineNum = i + 1;
-      var html;
-      var cacheEntry = file.highlightCache ? file.highlightCache[lineNum] : null;
-      if (cacheEntry && cacheEntry.raw === (lines[i] || '')) {
-        html = '<code class="hljs">' + cacheEntry.html + '</code>';
-      } else {
-        html = '<code class="hljs">' + escapeHtml(lines[i] || '') + '</code>';
+    for (var i = 1; i < lines.length; i++) {
+      if (/^(?:---|\.\.\.)[ \t]*\r?$/.test(lines[i])) {
+        lines[0] = '```yaml' + (lines[0].endsWith('\r') ? '\r' : '');
+        lines[i] = '```' + (lines[i].endsWith('\r') ? '\r' : '');
+        return lines.join('\n');
       }
-      blocks.push({
-        startLine: lineNum,
-        endLine: lineNum,
-        html: html,
-        isEmpty: lines[i].trim() === '',
-        cssClass: 'code-line'
-      });
     }
-    return blocks;
+
+    return content;
   }
 
   // ===== buildLineBlocks helpers =====
@@ -108,15 +81,10 @@
       return addGapLineBlocks(blocks, sourceLines, blockEnd, blockEnd);
     }
 
-    var highlighted = '';
-    if (lang && hljs && hljs.getLanguage(lang)) {
-      try { highlighted = hljs.highlight(token.content, { language: lang }).value; } catch (e) {}
-    }
-    if (!highlighted) highlighted = escapeHtml(token.content);
-
-    var codeLines = splitHighlightedCode(highlighted);
-    // Remove trailing empty line from fence
-    if (codeLines.length > 0 && codeLines[codeLines.length - 1] === '') codeLines.pop();
+    var ch = codeHighlight();
+    var codeLines = (lang && ch && ch.lines(token.content, lang)) ||
+      token.content.replace(/\n$/, '').split('\n').map(escapeHtml);
+    if (token.content === '') codeLines = [];
 
     // Opening fence line
     blocks.push({
@@ -133,7 +101,7 @@
       var isLast = (ci === codeLines.length - 1 && blockEnd <= ln);
       blocks.push({
         startLine: ln, endLine: ln,
-        html: '<code class="hljs">' + (codeLines[ci] || '&nbsp;') + '</code>',
+        html: '<code class="crit-code">' + (codeLines[ci] || '&nbsp;') + '</code>',
         isEmpty: false, cssClass: 'code-line' + (isLast ? ' code-last' : '')
       });
       coveredUpTo = ln;
@@ -296,25 +264,63 @@
     return String(s).replace(/&/g, '&amp;').replace(/"/g, '&quot;');
   }
 
-  // Handle a table token — split into per-row blocks.
-  function handleTableToken(tokens, i, md, blocks, sourceLines, coveredUpTo, blockEnd) {
-    var tableCloseIdx = findCloseToken(tokens, i);
+  function inlineVisibleLength(token) {
+    if (!token.children || token.children.length === 0) {
+      return Array.from(token.content || '').length;
+    }
 
-    // Build colgroup from header cell alignments
-    var colgroup = '';
-    var aligns = [];
-    for (var j = i + 1; j < tableCloseIdx; j++) {
-      if (tokens[j].type === 'th_open') {
-        aligns.push(tokens[j].attrGet('style') || '');
+    return token.children.reduce(function(length, child) {
+      if (child.nesting !== 0) return length;
+      var content = child.content || '';
+      if (child.type === 'html_inline') content = content.replace(/<[^>]*>/g, '');
+      return length + Array.from(content).length;
+    }, 0);
+  }
+
+  // Rendered diffs still place each source row in an independent line block.
+  // Give those fallback tables one shared colgroup so their columns align.
+  function buildTableColgroup(tokens, startIdx, endIdx) {
+    var preferredWidths = [];
+    var alignments = [];
+    var columnIndex = 0;
+
+    for (var j = startIdx + 1; j < endIdx; j++) {
+      var token = tokens[j];
+      if (token.type === 'tr_open') {
+        columnIndex = 0;
+      } else if (token.type === 'th_open' || token.type === 'td_open') {
+        var contentLength = 0;
+        for (var k = j + 1; k < endIdx &&
+             tokens[k].type !== 'th_close' && tokens[k].type !== 'td_close'; k++) {
+          if (tokens[k].type === 'inline') contentLength += inlineVisibleLength(tokens[k]);
+        }
+        preferredWidths[columnIndex] = Math.max(preferredWidths[columnIndex] || 0, contentLength);
+        if (token.type === 'th_open') alignments[columnIndex] = token.attrGet('style') || '';
+        columnIndex++;
       }
     }
-    if (aligns.length) {
-      colgroup = '<colgroup>' +
-        aligns.map(function(s) { return '<col' + (s ? ' style="' + s + '"' : '') + '>'; }).join('') +
-        '</colgroup>';
-    }
 
-    j = i + 1;
+    if (!preferredWidths.length) return '';
+    var weights = preferredWidths.map(function(length) { return Math.max(4, Math.min(48, length)); });
+    var totalWeight = weights.reduce(function(total, weight) { return total + weight; }, 0);
+
+    return '<colgroup>' + weights.map(function(weight, index) {
+      var alignment = alignments[index] || '';
+      if (alignment && alignment.slice(-1) !== ';') alignment += ';';
+      return '<col style="' + escapeAttr(alignment) + 'width:' +
+        (weight / totalWeight * 100).toFixed(2) + '%">';
+    }).join('') + '</colgroup>';
+  }
+
+  // Keep source rows as independently commentable blocks, but mark them as one
+  // table so the DOM renderer can place every row in the same native table.
+  function handleTableToken(tokens, i, md, blocks, sourceLines, coveredUpTo, blockEnd) {
+    var tableCloseIdx = findCloseToken(tokens, i);
+    var tableMap = tokens[i].map;
+    var tableId = 'table-' + (tableMap ? tableMap[0] : i);
+    var fallbackColgroup = buildTableColgroup(tokens, i, tableCloseIdx);
+
+    var j = i + 1;
     var inThead = false;
     var rowIndex = 0;
     var bodyRowIndex = 0;
@@ -332,7 +338,7 @@
           for (var ln = coveredUpTo; ln < trMap[0]; ln++) {
             var lineText = sourceLines[ln].trim();
             if (/^\|[\s\-:|]+\|$/.test(lineText) || /^[-:|][\s\-:|]*$/.test(lineText)) {
-              blocks.push({ startLine: ln + 1, endLine: ln + 1, html: '', isEmpty: false, cssClass: 'table-separator' });
+              blocks.push({ startLine: ln + 1, endLine: ln + 1, html: '', isEmpty: false, cssClass: 'table-separator', tableId: tableId, tableSection: 'tbody' });
             } else {
               blocks.push({ startLine: ln + 1, endLine: ln + 1, html: lineText === '' ? '' : escapeHtml(lineText), isEmpty: lineText === '' });
             }
@@ -340,17 +346,19 @@
 
           var trTokens = tokens.slice(j, trCloseIdx + 1);
           var section = inThead ? 'thead' : 'tbody';
-          var rowHtml = '<table class="split-table">' + colgroup +
-            '<' + section + '>' +
-            md.renderer.render(trTokens, md.options, {}) +
-            '</' + section + '></table>';
+          var nativeRowHtml = md.renderer.render(trTokens, md.options, {});
+          var rowHtml = '<table class="split-table" data-table-id="' + escapeAttr(tableId) + '">' +
+            fallbackColgroup + '<' + section + '>' +
+            nativeRowHtml + '</' + section + '></table>';
 
           var cls = 'table-row';
           if (rowIndex === 0) cls += ' table-first';
           if (!inThead && bodyRowIndex % 2 === 1) cls += ' table-even';
           blocks.push({
             startLine: trMap[0] + 1, endLine: trMap[1],
-            html: rowHtml, isEmpty: false, cssClass: cls
+            html: rowHtml, nativeRowHtml: nativeRowHtml,
+            isEmpty: false, cssClass: cls,
+            tableId: tableId, tableSection: section
           });
           coveredUpTo = trMap[1];
           rowIndex++;
@@ -486,8 +494,7 @@
   }
 
   var api = {
-    splitHighlightedCode: splitHighlightedCode,
-    buildCodeLineBlocks: buildCodeLineBlocks,
+    rewriteFrontmatterAsYamlFence: rewriteFrontmatterAsYamlFence,
     buildLineBlocks: buildLineBlocks,
     findCloseToken: findCloseToken,
     addGapLineBlocks: addGapLineBlocks,

@@ -16,6 +16,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const markdownit = require('../markdown-it.min.js');
 
 // We require the real route-utils so groupCommentsByRoute behaves exactly as
 // it does in the browser; only the DOM is stubbed.
@@ -41,6 +42,7 @@ function makeNode(tag) {
     dataset: {},
     style: {},
     attrs: {},
+    _listeners: {},
     parentNode: null,
     childNodes: [],
     scrollTop: 0,
@@ -57,8 +59,14 @@ function makeNode(tag) {
     },
     setAttribute(k, v) { this.attrs[k] = v; },
     getAttribute(k) { return this.attrs[k]; },
-    addEventListener() {},
-    removeEventListener() {},
+    addEventListener(type, fn) {
+      (this._listeners[type] = this._listeners[type] || []).push(fn);
+    },
+    removeEventListener(type, fn) {
+      const list = this._listeners[type] || [];
+      const idx = list.indexOf(fn);
+      if (idx !== -1) list.splice(idx, 1);
+    },
     appendChild(child) { return this.insertBefore(child, null); },
     insertBefore(child, ref) {
       if (child.parentNode) child.parentNode.removeChild(child);
@@ -290,6 +298,119 @@ test('renderCommentsPanel: filter hides cards without touching unaffected wrappe
     const cards2 = panelBody.firstChild.childNodes.find(n => n.classList.contains('comments-panel-file-cards'));
     assert.deepEqual(cards2.childNodes.map(n => n.dataset.id), ['1']);
     assert.strictEqual(cards2.childNodes[0], wrapper1Before, 'filter must not rebuild unaffected card');
+  } finally {
+    teardownDom(prev);
+  }
+});
+
+test('renderCommentsPanel: live comments use code-review markdown semantics', () => {
+  const prev = { document: global.document, window: global.window };
+  const { panelBody, win } = setupDom();
+  let commentMd;
+  win.markdownit = markdownit;
+  win.crit.commentHtml = {
+    normalizeCommentMarkdown(src) { return src; },
+    sanitize(html) { return html; },
+  };
+  win.crit.live.row = {
+    renderLivePinRow(_comment, deps) {
+      commentMd = deps.commentMd;
+      return makeNode('div');
+    },
+  };
+
+  try {
+    const { ctl, state } = makeCtl(panelBody);
+    state.comments = [{
+      id: '1',
+      body: 'body',
+      path: '/x',
+      dom_anchor: { pathname: '/x' },
+    }];
+    ctl.renderCommentsPanel();
+
+    assert.ok(commentMd, 'live comment card receives a markdown renderer');
+    assert.match(commentMd.render('"hello" (c)'), /“hello” \(c\)/);
+    assert.doesNotMatch(commentMd.render('"hello" (c)'), /©/);
+    assert.match(commentMd.render('first\nsecond'), /first\nsecond/);
+    assert.doesNotMatch(commentMd.render('first\nsecond'), /<br>/);
+    assert.match(commentMd.render('```js\nconst x = 1;\n```'), /<pre><code class="language-js">const x = 1;/);
+  } finally {
+    teardownDom(prev);
+  }
+});
+
+test('panel card click delegates pin focus to the chrome activation path', () => {
+  const prev = { document: global.document, window: global.window };
+  const { panelBody } = setupDom();
+  try {
+    const { ctl, state } = makeCtl(panelBody);
+    const pin = {
+      id: 'pin-1',
+      body: 'focus me',
+      dom_anchor: { pathname: '/dashboard', css_selector: '#target' },
+    };
+    const activated = [];
+    state.comments = [pin];
+    state.openPinAndFocus = comment => activated.push(comment);
+    // A direct agent send here would recreate the duplicate/racy path this
+    // regression test is intended to prevent.
+    state.postToAgent = () => assert.fail('panel renderer must not post agent messages');
+
+    ctl.installPanelCardRendererClick();
+    const card = makeNode('div');
+    card.className = 'comment-card';
+    card.dataset.id = 'pin-1';
+    const target = {
+      closest(selector) {
+        if (selector === 'button, a, input, textarea') return null;
+        if (selector === '.comment-card[data-id]') return card;
+        return null;
+      },
+    };
+
+    panelBody._listeners.click[0]({ target });
+    assert.deepEqual(activated, [pin]);
+  } finally {
+    teardownDom(prev);
+  }
+});
+
+test('panel card activation preserves control exclusions and supports Enter and Space', () => {
+  const prev = { document: global.document, window: global.window };
+  const { panelBody } = setupDom();
+  try {
+    const { ctl, state } = makeCtl(panelBody);
+    const pin = { id: 'pin-1', dom_anchor: { pathname: '/' } };
+    const activated = [];
+    state.comments = [pin];
+    state.openPinAndFocus = comment => activated.push(comment);
+
+    ctl.installPanelCardRendererClick();
+    ctl.installPanelCardRendererClick();
+
+    const card = makeNode('div');
+    card.className = 'comment-card';
+    card.dataset.id = 'pin-1';
+    const interactiveTarget = {
+      closest(selector) {
+        if (selector === 'button, a, input, textarea') return {};
+        return card;
+      },
+    };
+    panelBody._listeners.click[0]({ target: interactiveTarget });
+    assert.equal(activated.length, 0, 'interactive child click must not activate the card');
+
+    let prevented = 0;
+    const keydown = panelBody._listeners.keydown[0];
+    keydown({ key: 'Enter', target: card, preventDefault() { prevented++; } });
+    keydown({ key: ' ', target: card, preventDefault() { prevented++; } });
+    keydown({ key: 'Escape', target: card, preventDefault() { prevented++; } });
+
+    assert.deepEqual(activated, [pin, pin]);
+    assert.equal(prevented, 2);
+    assert.equal(panelBody._listeners.click.length, 1, 'installer must remain idempotent');
+    assert.equal(panelBody._listeners.keydown.length, 1, 'installer must remain idempotent');
   } finally {
     teardownDom(prev);
   }

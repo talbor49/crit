@@ -196,8 +196,8 @@ flowchart TD
 - Every module is an IIFE with dual export (`window.crit.<namespace>` at runtime,
   `module.exports` for Node tests). No ES modules: there is no build step.
 - Appearance is CSS custom properties only. `theme.css` holds the built-in
-  dark/light palettes plus the community palettes; adding one is a single
-  `[data-theme="…"]` block — see [`THEMES.md`](THEMES.md).
+  dark/light tokens; `crit-theme-palette.js` derives UI tokens from the chosen
+  light/dark Shiki theme so code and chrome share one palette.
 
 ## 5. LSP integration (`internal/lsp` → gopls)
 

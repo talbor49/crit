@@ -5,22 +5,22 @@
 [![Release](https://img.shields.io/github/release/tomasz-tomczyk/crit.svg)](https://github.com/tomasz-tomczyk/crit/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-Review and comment on plans, code diffs, frontend elements and send feedback directly to your agent.
+Review your coding agent's plans, diffs and running apps in the browser. Click a line, leave a comment, and the agent gets it.
 
 ![Crit UI for "notification-plan.md" showing comment left on "Queue - Redis Streams, SQS, RabbitMQ" line saying "Just use SQS - we're in AWS"](docs/images/demo-overview.png)
 
 ## Adaptive UI for each type of output
 
-For agents, plans and code are all the same - it's just text, but for us, humans, reviewing generated plans and reviewing web application are two very different activities.
+To an agent, plans and code are both just text. To you, reviewing a plan and reviewing a web app are different jobs.
 
-Crit adds a proper interface for each type of output and lets you point at the exact thing that is wrong and leave a comment for the agent to fix:
+Crit gives each type of output its own review UI. Point at the exact thing that's wrong and leave a comment for the agent:
 
-- `crit plan.md` renders a markdown file with proper formatting and review UI
-- `crit` auto-detects git changes and shows syntax-highlighted diffs for local review.
-- `crit http://localhost:3000` proxies your running app and adds a review interface to it
-- `crit landing.html` renders a static HTML artifact to review
+- `crit plan.md` renders a markdown file with review comments.
+- `crit` finds your git changes and shows them as syntax-highlighted diffs.
+- `crit http://localhost:3000` proxies your running app and adds a review layer on top.
+- `crit landing.html` renders a static HTML file you can click and comment on.
 
-Everything runs locally via one single binary.
+Everything runs locally from a single binary.
 
 ## Quickstart
 
@@ -30,7 +30,7 @@ Brew:
 brew install crit
 ```
 <details>
-<summary>Also available via Go, Nix, Windows</summary>
+<summary>Also available via Go, Nix and Windows</summary>
 
 Go:
 ```bash
@@ -52,7 +52,7 @@ iwr https://github.com/tomasz-tomczyk/crit/releases/latest/download/crit-windows
 
 Or download the latest release from [GitHub](https://github.com/tomasz-tomczyk/crit/releases/latest).
 
-## 2. Integrate with your agent
+### 2. Integrate with your agent
 Claude Code:
 ```
 claude plugin marketplace add tomasz-tomczyk/crit
@@ -64,15 +64,15 @@ Crit also works with Cursor, GitHub Copilot, OpenCode, Codex, Gemini, Qwen, Herm
 ### 3. Tell your agent to use `crit`
 
 Most integrations include a `/crit` slash command that automates the full review loop.
-Agent launches Crit, waits for your review and acts on the feedback.
-Repeat the process until you approve the changes.
+The agent launches Crit, waits for your review, then acts on the feedback.
+Repeat until you approve.
 
 Here's a 2-minute demo walkthrough of plan review and branch review:
 [![Crit demo](docs/images/video-thumbnail.png)](https://www.youtube.com/watch?v=LHwfdvePf5A)
 
 ## Usage
 
-The recommended way is to use `/crit` command with your agent after any piece of work - whether it wrote a plan or made some code changes. You can however, launch it in your terminal by yourself and paste the prompt when you finish to your agent.
+The recommended way is to run the `/crit` command in your agent after any piece of work, whether it wrote a plan or changed code. You can also launch Crit yourself in a terminal and paste the prompt back to your agent when you finish.
 
 ```bash
 crit                              # auto-detect changed files in your repo
@@ -82,12 +82,26 @@ crit http://localhost:3000        # review a running dev server
 crit landing.html                 # review a static HTML file
 ```
 
-If talking to an agent, you can invoke the `/crit` command and optionally provide arguments like the above examples or the agent will try to launch the right thing based on the context of the conversation.
+In your agent chat, run `/crit` with any of the arguments above. Run it bare and the agent picks what to launch from the conversation.
 
-For larger branch, PR, or range reviews, `crit story` can generate an optional
-chaptered overview of the diff before you review it. See the
-**[story mode guide](docs/story-mode.md)** for the workflow and custom prompt
-setup.
+### Story mode
+
+For larger branch, PR, MR, or range reviews, **story mode** adds a chaptered
+overview of the diff — thematic chapters, a prologue, and a support bucket for
+noise — so you can understand the shape of the change before line-by-line
+review. It is an explainer, not a reviewer.
+
+**Recommended:** invoke `/crit-story` (or `$crit-story`, `/skill:crit-story`,
+depending on your agent) after `crit install <tool>`. Your agent authors the
+story in-session via `crit story --prep` / `--story-file`. Only run it when you
+explicitly ask — agents will not infer it from a normal `/crit` review.
+
+**Alternative:** `crit story` from the terminal uses your global `agent_cmd`
+(separate LLM spend). Generation is LLM-driven exploration — cost depends on
+change complexity more than raw file/diff size, and does not scale linearly.
+In our experience, complex PRs (~20–50 files, ~2k–5k lines) land around
+$1–$1.40 with Claude Opus 5. See the **[story mode guide](docs/story-mode.md)**
+for commands, custom prompts, JSON shape, and token-cost notes.
 
 ### Live mode
 
@@ -117,11 +131,18 @@ crit live http://localhost:4000/dashboard --cdp-url http://127.0.0.1:9222
 
 Relative paths resolve from the repo root. Prefer a gitignored file under `.crit/` over committing `live_cookie` inline. Run `crit live --help` for all flags.
 
+If Comment/Pin stays unavailable, or a framework needs local CSP / iframe
+tweaks, see the **[live mode guide](docs/live-mode.md)** (injection model,
+common failures, Phoenix / Vite / Next.js recipes).
+
 ```bash
 crit status                       # show review file path and daemon status
+crit resume                       # pick a previous review to reopen
 crit stats                        # show lifetime review statistics
 crit cleanup                      # delete stale review files
 ```
+
+`crit resume` lists every review in `~/.crit/reviews`, newest first, with its branch or files, directory, age, and open comment count. Choosing one reconnects to its daemon, or restarts the daemon in the directory the review came from when it has stopped — so you can resume a review from anywhere. Pass `--list` to print the list instead, or a session ID to skip the picker.
 
 ## Features
 
@@ -150,6 +171,8 @@ AI agents can use `crit comment` to add inline review comments without opening t
 ```bash
 crit comment src/auth.go:42 'Missing null check'
 crit comment src/handler.go:15-28 'Error handling issue'
+crit comment --selector 'h1' 'Heading is vague'                 # live app or HTML preview
+crit comment --selector '#save' --route /settings 'Save stays disabled'
 crit comment --session 839f3b4cd5d6 src/auth.go:42 'Target this review'
 echo '[{"body":"Overall feedback"}]' | crit comment --session 839f3b4cd5d6 --json
 crit comment --output ~/.crit src/auth.go:42 'comment'  # same as default (~/.crit/reviews/<key>/)
@@ -317,8 +340,7 @@ Notes:
 - **Concurrent reviews.** Each instance runs on its own port - review multiple plans at once.
 - **Syntax highlighting.** Code blocks are highlighted and split per-line, so you can comment on individual lines inside a fence.
 - **Live file watching.** The browser reloads automatically when the source file changes.
-- **Dark/light/system theme.** Three-button pill in the header, persisted to localStorage.
-- **Community palettes.** Settings → Display → Palette ships Catppuccin Mocha & Latte, Dracula, Nord, Gruvbox Dark, and Rosé Pine alongside the built-in light and dark. Adding your own is one CSS block — see [THEMES.md](THEMES.md).
+- **Paired UI and code themes.** Choose light and dark Shiki-based palettes in Settings; code, rendered markdown and review UI share their colours. System/Light/Dark selects the active palette. Preferences persist in a cookie across ports.
 - **Configurable code font.** Code-review Settings → Display → Code font lists coding/monospace fonts detected by the local Crit daemon, plus Default, System monospace, and a custom `font-family` fallback. Applies to code and diffs, and persists across sessions.
 - **Configurable UI font.** Settings → Display → UI font switches the chrome, comments, and file tree between Inter, System UI, a humanist sans, a serif, monospace, or any `font-family` you type.
 - **Review header.** `crit describe --title "…" --body "…"` puts a title and a markdown summary above the file list, so a reviewer opens the tab already knowing what the change is. Agents can pipe one in with `crit describe --title "…" -`.
@@ -355,15 +377,16 @@ All keys are optional — omit any you don't need.
 | `host`                 | string   | `"127.0.0.1"`              | Listen host (global/CLI/env only). Non-loopback values also require `--allow-unauthenticated-network` / `CRIT_ALLOW_UNAUTHENTICATED_NETWORK=1`. Prefer loopback + SSH/Tailscale/Docker host-loopback publish. |
 | `no_open`              | bool     | `false`                    | Don't auto-open the browser when starting a review.                                                                                                                                     |
 | `quiet`                | bool     | `false`                    | On success, suppress daemon connect/start lines, integration tips, and the session summary. Errors, `approved:`, and the finish prompt are unchanged. |
-| `output`               | string   | `~/.crit`                  | Crit data root for reviews. Reviews live in `<root>/reviews/<key>/` (same layout as the default). A leftover `<root>/.crit` from when `output` named a single review folder is still used (with a warning) until you move or remove it. |
+| `output`               | string   | `~/.crit`                  | Crit data root for reviews. Reviews live in `<root>/reviews/<key>/` (same layout as the default). |
 | `author`               | string   | VCS user name              | Author name shown on comments. Falls back to your configured VCS user name.                                                                                                            |
 | `forge`                | string   | `"auto"`                   | Remote review provider: `"auto"`, `"github"`, or `"gitlab"`. Auto-detection uses the repository remote; set this for ambiguous self-managed hosts. |
 | `gitlab_url`           | string   | `"https://gitlab.com"`     | GitLab base URL used for every MR operation. Set once for a self-managed instance; MR URL arguments must use the same host. |
 | `base_branch`          | string   | auto-detected              | Base branch to diff against (e.g. `"main"`, `"develop"`). Overrides auto-detection.                                                                                                     |
 | `ignore_patterns`      | string[] | `[".crit/"]` | File patterns to exclude from git-mode file lists. Global and project patterns are merged.                                                                                              |
 | `auto_viewed_patterns` | string[] | `[]`                       | File patterns auto-marked as viewed (collapsed) once when a review opens — e.g. `["*.lock", "generated/", "PLAN.md"]`. Manually un-marking a file keeps it open. Global and project patterns are merged. |
+| `default_markdown_view` | string | `""` (diff in git mode) | Initial view for markdown files (Document/Diff toggle) in git mode: `"document"` opens them in document view, `"diff"` (or unset) keeps diff view. File mode is always document view. Project overrides global. |
 | `cleanup_on_approve`   | bool     | `true`                     | Automatically delete the review file when you approve with no unresolved comments. Set to `false` to preserve review history.                                                           |
-| `notify_on_round_ready`| bool     | `false`                    | Opt in to a desktop notification when a review round becomes ready for you (after the agent finishes addressing comments).       |
+| `notify_on_round_ready`| bool     | `false`                    | Opt in to a desktop notification when a review round becomes ready for you (after the agent finishes addressing comments). On macOS, install [`terminal-notifier`](https://github.com/julienXX/terminal-notifier) (`brew install terminal-notifier`) so clicking the notification opens the review URL — without it, clicking falls back to AppleScript's `display notification`, which macOS attributes to Script Editor and activates that instead of your browser. |
 | `no_update_check`      | bool     | `false`                    | Don't check for new versions on startup.                                                                                                                                                |
 | `no_integration_check` | bool     | `false`                    | Skip the integration config freshness check on startup.                                                                                                                                 |
 | `lsp`                  | bool     | `true`                     | Language-server features (hover, go-to-definition, find-references) for Go files. Only activates when `gopls` is on PATH. See [Code intelligence for Go diffs](#code-intelligence-for-go-diffs-lsp). |
@@ -407,6 +430,7 @@ These keys can only be set in `~/.crit.config.json` (global). Project-level `.cr
 | `public_url`           | string   | `""`                       | Advertised base URL for stderr and browser-open (e.g. `https://machine.ts.net` via tailscale serve). Listen address unchanged. Requires `--allow-unauthenticated-network` / `CRIT_ALLOW_UNAUTHENTICATED_NETWORK=1`. |
 | `plan_approve_mode`    | string   | unset                      | Claude Code permission mode after Crit approves an `ExitPlanMode` hook: `default`, `manual`, `acceptEdits`, `plan`, `auto`, `dontAsk`, or `bypassPermissions`. The update uses `destination: "session"`, so it lasts only for the current Claude Code session. See [Claude Code plan approval mode](integrations/README.md#claude-code-plan-approval-mode). |
 | `close_on_approve_after_ms` | int | unset (disabled)          | Auto-close the review tab this many milliseconds after you Approve with no unresolved comments. Unset means no auto-close (current behavior); negative values are treated as unset. A Cancel button during the countdown skips the close for that approval. |
+| `stale_review_days`    | int      | `14`                       | Delete reviews untouched for this many days in the background sweep that runs when a review starts. Unset or non-positive values use the default. `crit cleanup --days N` is unaffected. |
 
 ### CLI flags
 
@@ -417,7 +441,7 @@ These keys can only be set in `~/.crit.config.json` (global). Project-level `.cr
 | `--public-url`  |       | `public_url`          | Advertised review URL (listen unchanged) |
 | `--allow-unauthenticated-network` | | — | Required with non-loopback `--host` or any `--public-url` |
 | `--no-open`     |       | `no_open`             | Don't auto-open browser                |
-| `--output`      | `-o`  | `output`              | Crit data root for reviews (`<root>/reviews/<key>/`). Honors a leftover `<root>/.crit` from older crit versions until removed. |
+| `--output`      | `-o`  | `output`              | Crit data root for reviews (`<root>/reviews/<key>/`). |
 | `--quiet`       | `-q`  | `quiet`               | On success, suppress connect/start status, tips, and session summary                 |
 | `--base-branch` |       | `base_branch`         | Base branch to diff against            |
 | `--vcs`         |       | `vcs`                 | VCS backend (`git`, `sl`, or `jj`)     |
@@ -510,5 +534,6 @@ For running crit alongside an AI agent inside a container, with the review UI re
 Crit embeds the following open-source libraries:
 
 - [markdown-it](https://github.com/markdown-it/markdown-it): Markdown parser
-- [highlight.js](https://github.com/highlightjs/highlight.js): Syntax highlighting
+- [@pierre/diffs](https://github.com/pierrecomputer/pierre): Diff and code rendering
+- [Shiki](https://github.com/shikijs/shiki): Syntax highlighting and code themes
 - [Mermaid](https://github.com/mermaid-js/mermaid): Diagram rendering

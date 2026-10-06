@@ -73,55 +73,23 @@
     }
   }
 
-  // ---- Themes ----
-  // `system`, `light`, and `dark` are built in; everything after them is a
-  // community palette contributed as one [data-theme="<id>"] block in
-  // theme.css (see THEMES.md). `dark` here only tells mermaid and the
-  // scrollbar which side of the fence a palette sits on.
-  const THEMES = [
-    { id: 'system', label: 'System', dark: null },
-    { id: 'light', label: 'Light', dark: false },
-    { id: 'dark', label: 'Dark', dark: true },
-    { id: 'catppuccin-mocha', label: 'Catppuccin Mocha', dark: true },
-    { id: 'catppuccin-latte', label: 'Catppuccin Latte', dark: false },
-    { id: 'dracula', label: 'Dracula', dark: true },
-    { id: 'nord', label: 'Nord', dark: true },
-    { id: 'gruvbox-dark', label: 'Gruvbox Dark', dark: true },
-    { id: 'rose-pine', label: 'Rosé Pine', dark: true },
-  ];
-  const BUILTIN_THEME_IDS = ['system', 'light', 'dark'];
-
-  function themeById(id) {
-    for (let i = 0; i < THEMES.length; i++) {
-      if (THEMES[i].id === id) return THEMES[i];
-    }
-    return null;
-  }
-
-  // Community themes carry a class so one generic highlight.js block can read
-  // their --crit-syn-* tokens; the built-in dark/light keep their own rules.
-  function applyThemeChoice(id) {
-    const theme = themeById(id) || THEMES[0];
-    const html = document.documentElement;
-    if (theme.id === 'system') html.removeAttribute('data-theme');
-    else html.setAttribute('data-theme', theme.id);
-    html.classList.toggle('crit-theme-custom', BUILTIN_THEME_IDS.indexOf(theme.id) === -1);
-    html.classList.toggle('crit-theme-light', theme.dark === false);
-    return theme;
-  }
-
   function applyThemeFromCookie() {
-    return applyThemeChoice(readThemeFromSettings());
+    const t = readThemeFromSettings();
+    const html = document.documentElement;
+    if (t === 'light' || t === 'dark') html.setAttribute('data-theme', t);
+    else html.removeAttribute('data-theme');
+    // UI palette for the chosen light/dark theme (crit-theme-palette.js).
+    if (window.crit && window.crit.themePalette) window.crit.themePalette.applySaved(html);
   }
 
-  // True when the active palette is dark, resolving `system` against the OS.
-  function isDarkTheme() {
-    const theme = themeById(readThemeFromSettings()) || THEMES[0];
-    if (theme.dark === null) {
-      return !(typeof window !== 'undefined' && window.matchMedia &&
-        window.matchMedia('(prefers-color-scheme: light)').matches);
-    }
-    return theme.dark;
+  // Rendered markdown follows the code display settings (Pierre applies them
+  // to diffs and code files) through CSS keyed on <html data-line-numbers /
+  // data-code-overflow>: gutter numbers hide, code blocks wrap. Call on load
+  // and after either setting changes.
+  function applyDisplayAttributes(root) {
+    const html = root || document.documentElement;
+    html.setAttribute('data-line-numbers', getSetting('lineNumbers', 'on') === 'off' ? 'off' : 'on');
+    html.setAttribute('data-code-overflow', getSetting('codeOverflow', 'scroll') === 'wrap' ? 'wrap' : 'scroll');
   }
 
   // Generic crit-settings JSON cookie accessors (mirror app.js semantics).
@@ -302,6 +270,9 @@
 
     var t = document.createElement('div');
     t.className = 'mini-toast mini-toast--' + kind;
+    t.setAttribute('role', kind === 'error' ? 'alert' : 'status');
+    t.setAttribute('aria-live', kind === 'error' ? 'assertive' : 'polite');
+    t.setAttribute('aria-atomic', 'true');
     t.textContent = (message == null) ? '' : String(message);
     host.appendChild(t);
 
@@ -554,6 +525,7 @@
   async function runFinishReview(opts) {
     var o = opts || {};
     var dedup = o.dedup;
+    if (serverStopped) return null;
     if (dedup && typeof dedup.busy === 'function' && dedup.busy()) return null;
     if (dedup && typeof dedup.set === 'function') dedup.set();
     try {
@@ -561,6 +533,7 @@
         var consentOk = await o.checkConsent();
         if (!consentOk) return null;
       }
+      if (serverStopped) return null;
       var resp = await fetch('/api/finish', { method: 'POST' });
       if (!resp.ok) throw new Error('Finish review failed: HTTP ' + resp.status);
       var data = await resp.json();
@@ -637,17 +610,24 @@
 
       var closeMs;
       if (approved) {
-        // close_on_approve_after_ms is global-only and off by default; read
-        // it fresh from /api/config rather than requiring every caller to
-        // thread a cached copy through. Best-effort — a config fetch failure
-        // just means no auto-close, never blocks the approval itself.
-        try {
-          var cfgResp = await fetch('/api/config');
-          if (cfgResp && cfgResp.ok) {
-            var cfgData = await cfgResp.json();
-            closeMs = cfgData && cfgData.close_on_approve_after_ms;
-          }
-        } catch (_) { /* best effort */ }
+        // close_on_approve_after_ms is global-only and off by default. Prefer
+        // the value baked into the /api/finish response: the daemon may stop
+        // immediately after an approved finish (stopDaemonOnApproval), so a
+        // separate /api/config round-trip can race and fail. Fall back to the
+        // config endpoint only when the finish payload omits the field (older
+        // daemon). Best-effort — a missing/failed config fetch just means no
+        // auto-close, never blocks the approval itself.
+        if (typeof data.close_on_approve_after_ms === 'number') {
+          closeMs = data.close_on_approve_after_ms;
+        } else {
+          try {
+            var cfgResp = await fetch('/api/config');
+            if (cfgResp && cfgResp.ok) {
+              var cfgData = await cfgResp.json();
+              closeMs = cfgData && cfgData.close_on_approve_after_ms;
+            }
+          } catch (_) { /* best effort */ }
+        }
       }
 
       if (approved && typeof o.onApproved === 'function') o.onApproved(prompt);
@@ -983,6 +963,9 @@
     'Run <kbd>crit overview.html</kbd> to review an artifact HTML file visually.',
     'Ask your agent to review your work with Crit and leave comments with it.',
     'Enjoying Crit? A GitHub star or sharing it with colleagues helps a lot!',
+    'Thank you for over 1,000 stars on GitHub! ❤️',
+    'If you find Crit useful, please consider <a href="https://github.com/sponsors/tomasz-tomczyk" target="_blank" rel="noopener">sponsoring the effort on GitHub</a>.',
+    'Reviewing a complex code change? Try out the new Story mode with <kbd>/crit-story</kbd>.',
   ];
 
   function startTipRotation(extraTips) {
@@ -1008,7 +991,23 @@
     if (_tipInterval) { clearInterval(_tipInterval); _tipInterval = null; }
   }
 
+  // Set once the daemon announced server-shutdown; the page is read only from
+  // then on, so nothing may re-enable finishing.
+  var serverStopped = false;
+
+  // Shows the finish button as a disabled "Session complete" once the server
+  // has stopped. Returns true when it did, so callers skip their own label.
+  function lockFinishBtnIfStopped(btn) {
+    if (!serverStopped || !btn) return false;
+    btn.textContent = 'Session complete';
+    btn.disabled = true;
+    btn.classList.remove('btn-primary');
+    return true;
+  }
+
   function showDisconnected() {
+    serverStopped = true;
+    lockFinishBtnIfStopped(document.getElementById('finishBtn'));
     if (document.querySelector('.disconnected-banner')) return;
     var header = document.querySelector('.header');
     if (!header) return;
@@ -1162,6 +1161,7 @@
 
   function applyProjectPromptTrustUI(cfg, finishBtn) {
     if (!finishBtn || !cfg) return;
+    if (lockFinishBtnIfStopped(finishBtn)) return;
     if (cfg.project_prompts_untrusted) {
       // The trust dialog is opened by the finish button's click handler.
       // Keep the button actionable so the user can make that trust choice;
@@ -1188,9 +1188,7 @@
     setCookie,
     readThemeFromSettings,
     applyThemeFromCookie,
-    applyThemeChoice,
-    isDarkTheme,
-    THEMES,
+    applyDisplayAttributes,
     getSetting,
     setSetting,
     CODE_FONT_PRESETS,
@@ -1212,6 +1210,7 @@
     computeResizeDelta,
     attachImageUploads,
     showDisconnected,
+    lockFinishBtnIfStopped,
     startTipRotation,
     stopTipRotation,
     ensureProjectPromptTrust,

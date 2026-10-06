@@ -1,6 +1,7 @@
 package session
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -25,6 +26,7 @@ type planConfig struct {
 	publicURL                   string
 	allowUnauthenticatedNetwork bool
 	noOpen                      bool
+	noWait                      bool
 	quiet                       bool
 }
 
@@ -37,12 +39,14 @@ func resolvePlanConfig(args []string) planConfig {
 	publicURL := fs.String("public-url", "", "Advertised base URL (overrides CRIT_PUBLIC_URL)")
 	allowUnauthNet := fs.Bool(config.AllowUnauthenticatedNetworkFlag, false, "Allow non-loopback listen or public_url without authentication")
 	noOpen := fs.Bool("no-open", false, "Don't auto-open browser")
+	noWait := fs.Bool("no-wait", false, "Save the plan version and exit without starting a review")
 	quiet := fs.Bool("quiet", false, "On success, suppress connect/start status, tips, and session summary")
 	fs.BoolVar(quiet, "q", false, "On success, suppress status (shorthand)")
 	// Keep in sync with the fs.Bool/fs.BoolVar registrations above.
 	args = clicmd.ReorderFlagsFirst(args, map[string]bool{
 		config.AllowUnauthenticatedNetworkFlag: true,
 		"no-open":                              true,
+		"no-wait":                              true,
 		"quiet":                                true,
 		"q":                                    true,
 	})
@@ -55,6 +59,7 @@ func resolvePlanConfig(args []string) planConfig {
 		publicURL:                   *publicURL,
 		allowUnauthenticatedNetwork: *allowUnauthNet,
 		noOpen:                      *noOpen,
+		noWait:                      *noWait,
 		quiet:                       *quiet,
 	}
 
@@ -108,8 +113,6 @@ func resolvePlanSlug(name string, content []byte) string {
 }
 
 func RunPlan(args []string) error {
-	go backgroundCleanup()
-
 	pc := resolvePlanConfig(args)
 	content, err := readPlanContent(pc)
 	if err != nil {
@@ -121,6 +124,13 @@ func RunPlan(args []string) error {
 	if err != nil {
 		return err
 	}
+
+	if pc.noWait {
+		cwd, _ := daemon.ResolvedCWD()
+		return savePlanWithoutReview(os.Stdout, os.Stderr, storageDir, slug, content, pc.quiet || config.LoadConfig(cwd).Quiet)
+	}
+
+	go backgroundCleanup()
 
 	ver, err := SavePlanVersion(storageDir, content)
 	if err != nil {
@@ -156,8 +166,33 @@ func RunPlan(args []string) error {
 	}
 
 	approved := daemon.RunReviewClient(entry, key, quiet)
-	killDaemonOnApproval(approved, entry.PID)
-	cleanupOnApproval(approved, entry.ReviewPath, config.LoadConfig(cwd).CleanupOnApproveEnabled())
+	stopDaemonOnApproval(approved, entry, key, config.LoadConfig(cwd).CleanupOnApproveEnabled())
+	return nil
+}
+
+// savePlanWithoutReview is `crit plan --no-wait`: it saves content as the
+// plan's next version and returns without starting a daemon, so a tool can
+// keep a document in crit and comment on it with `crit comment --plan`.
+// Content equal to current.md adds no version. The slug goes to stdout.
+func savePlanWithoutReview(stdout, stderr io.Writer, storageDir, slug string, content []byte, quiet bool) error {
+	current, err := os.ReadFile(filepath.Join(storageDir, "current.md"))
+	if err == nil && bytes.Equal(current, content) {
+		if !quiet {
+			fmt.Fprintf(stderr, "Plan '%s' unchanged (v%03d)\n", slug, latestPlanVersion(storageDir))
+		}
+		fmt.Fprintln(stdout, slug)
+		return nil
+	}
+
+	ver, err := SavePlanVersion(storageDir, content)
+	if err != nil {
+		fmt.Fprintf(stderr, "Error saving plan: %v\n", err)
+		return clicmd.ExitError{Code: 1, Err: errors.New("exit")}
+	}
+	if !quiet {
+		fmt.Fprintf(stderr, "Plan '%s' saved as v%03d (%d bytes)\n", slug, ver, len(content))
+	}
+	fmt.Fprintln(stdout, slug)
 	return nil
 }
 
@@ -308,13 +343,20 @@ func runPlanReviewHook(logPrefix, sessionID string, content []byte, emitDecision
 	}
 
 	approved, prompt := daemon.RunReviewClientRaw(entry, key)
-	killDaemonOnApproval(approved, entry.PID)
-	cleanupOnApproval(approved, entry.ReviewPath, cfg.CleanupOnApproveEnabled())
+	stopDaemonOnApproval(approved, entry, key, cfg.CleanupOnApproveEnabled())
 	emitDecision(approved, prompt)
+}
+
+func automaticPlanReviewDisabled() bool {
+	return os.Getenv("CRIT_PLAN_REVIEW") == "off"
 }
 
 // RunPlanHook is the PermissionRequest hook handler for ExitPlanMode.
 func RunPlanHook() error {
+	if automaticPlanReviewDisabled() {
+		return nil
+	}
+
 	go backgroundCleanup()
 
 	var event planHookEvent
@@ -355,6 +397,10 @@ func RunPlanHook() error {
 
 // RunCodexPlanHook is the Stop hook handler for Codex proposed-plan review.
 func RunCodexPlanHook() error {
+	if automaticPlanReviewDisabled() {
+		return nil
+	}
+
 	var event codexStopHookEvent
 	if err := json.NewDecoder(os.Stdin).Decode(&event); err != nil {
 		fmt.Fprintf(os.Stderr, "crit plan-hook --mode codex: could not parse stdin: %v\n", err)

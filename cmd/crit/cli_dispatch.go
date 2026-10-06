@@ -32,7 +32,7 @@ Open a GitHub pull request for review.`},
 	{name: "mr", handler: runMR, help: `Usage: crit mr <iid|url>
 
 Open a GitLab merge request for review.`},
-	{name: "pull", handler: runPull, help: `Usage: crit pull [--output <dir>] [number|url]
+	{name: "pull", handler: runPull, help: `Usage: crit pull [--session <id>] [--output <dir>] [number|url]
 
 Fetch PR/MR comments into the local review file.`},
 	{name: "push", handler: runPush, help: `Usage: crit push [options] [number|url]
@@ -40,6 +40,7 @@ Fetch PR/MR comments into the local review file.`},
 Post local comments as a PR/MR review.
 
 Options:
+      --session <id>     Target an active review session
       --dry-run          Preview without posting
   -e, --event <type>     comment, approve, or request-changes
   -m, --message <text>   Review-level message
@@ -60,23 +61,27 @@ Options:
 	{name: "comment", handler: runComment, help: `Usage: crit comment [options] <body>
        crit comment [options] <path> <body>
        crit comment [options] <path>:<line[-end]> <body>
+       crit comment [options] --selector <css> [--route <path>] <body>
        crit comment [options] --reply-to <id> [--resolve] <body>
        crit comment [options] --json [--file <path>]
        crit comment [options] --clear
 
 Add, reply to, bulk import, or clear review comments.
+Live reviews and HTML preview use --selector to pin a DOM element.
 
 Options:
-  -o, --output <dir>   Crit data root for reviews
-      --author <name>  Comment author
-      --plan <name>    Target a stored plan review
-      --session <id>   Target an active review session (all comment modes)
-      --reply-to <id>  Reply to an existing comment
-      --resolve        Resolve the parent after replying
-      --path <path>    File path for a reply
-      --json           Read bulk comments as JSON
-  -f, --file <path>    Read JSON from a file
-      --scope <mode>   Override comment focus scope`},
+  -o, --output <dir>     Crit data root for reviews
+      --author <name>    Comment author
+      --plan <name>      Target a stored plan review
+      --session <id>     Target an active review session (all comment modes)
+      --reply-to <id>    Reply to an existing comment
+      --resolve          Resolve the parent after replying
+      --path <path>      File path for a reply
+      --selector <css>   CSS selector for a live or preview pin
+      --route <path>     Page path for that pin
+      --json             Read bulk comments as JSON
+  -f, --file <path>      Read JSON from a file
+      --scope <mode>     Override comment focus scope`},
 	{name: "comments", handler: runComments, help: `Usage: crit comments [--session <id>] [--json] [--all] [review]
 
 List unresolved comments, with review-level comments first.`},
@@ -117,12 +122,17 @@ Options:
       --allow-unauthenticated-network
                           Allow non-loopback --host or --public-url
       --no-open           Do not open a browser
+      --no-wait           Save the version and exit; do not start a review
   -q, --quiet             On success, suppress connect/start status, tips, and session summary`},
 	{name: "plan", handler: runPlan, help: `Usage: crit plan [--name <slug>] [options] <file>
        echo "content" | crit plan [--name <slug>] [options]
 
 Create or continue a plan-file review. If --name is omitted, crit derives it
 from the plan content.
+
+With --no-wait, crit saves the plan as its next version and exits without
+starting a review (no version is added when the content is unchanged). It
+prints the slug, for use with crit comment --plan <slug>.
 
 Options:
       --host <host>       Host to listen on
@@ -131,6 +141,7 @@ Options:
                           Allow non-loopback --host or --public-url
   -p, --port <port>       Port to listen on
       --no-open           Do not open a browser
+      --no-wait           Save the version and exit; do not start a review
   -q, --quiet             On success, suppress connect/start status, tips, and session summary`},
 	{name: "story", handler: runStory, helpFn: printStoryUsage, bareHelp: true},
 	{name: "stop", handler: runStop, help: `Usage: crit stop [--all] [file...]
@@ -140,6 +151,19 @@ exact file-mode session, or use --all to stop every daemon.`},
 	{name: "status", handler: runStatus, help: `Usage: crit status [--json]
 
 Show active session IDs and review paths, daemon status, and comment counts.`},
+	{name: "resume", handler: runResume, help: `Usage: crit resume [--list | <id>] [review options]
+
+Pick a stored review to reopen. Without arguments this shows an interactive
+list of every review in ~/.crit/reviews, newest first, and reconnects to the
+one you choose — restarting its daemon in the directory it came from when that
+daemon has stopped. Pass a session ID to skip the picker.
+
+Options:
+  -l, --list               Print the list instead of opening the picker
+
+Any other option is passed through to the review, so flags like --no-open work.
+Reviews stored outside ~/.crit/reviews are not listed: reopen a plan with
+crit plan --name <slug>, and an --output review with crit --session <id>.`},
 	{name: "stats", handler: runStats, help: `Usage: crit stats [--json]
 
 Show lifetime review statistics.`},
@@ -257,6 +281,7 @@ Review:
   crit plan --name <slug> <file>             Review a plan file
   crit story                                 Generate and review a story-mode diff
   crit --session <id>                        Reconnect to an existing review session
+  crit resume [--list | <id>]               Pick a stored review to reopen
 
 Comments:
   crit comment <path>:<line[-end]> <body>    Add a comment (headless, no server needed)
@@ -266,8 +291,8 @@ Comments:
   crit comments [--session <id>] [--json] [--all] [review]    List unresolved comments (review-level first)
 
 Remote review sync (provider auto-detected, or set "forge" in config):
-  crit pull [number|url]                     Fetch PR/MR comments into the review file
-  crit push [--dry-run] [number|url]         Post review comments to a PR/MR
+  crit pull [--session <id>] [number|url]    Fetch PR/MR comments into the review file
+  crit push [--session <id>] [--dry-run] [number|url]  Post review comments to a PR/MR
 
 Setup & management:
   crit install <agent>                       Install integration for an AI coding tool

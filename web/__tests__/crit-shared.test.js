@@ -203,6 +203,7 @@ function makeToastSandbox() {
       _listeners: {},
       classList: elClassList(),
       textContent: '',
+      attrs: {},
       _className: '',
       get className() { return this._className; },
       set className(v) {
@@ -221,6 +222,12 @@ function makeToastSandbox() {
         if (i >= 0) this._children.splice(i, 1);
         child.parentNode = null;
         return child;
+      },
+      setAttribute(name, value) {
+        this.attrs[name] = String(value);
+      },
+      getAttribute(name) {
+        return Object.prototype.hasOwnProperty.call(this.attrs, name) ? this.attrs[name] : null;
       },
       addEventListener(evt, cb /* , opts */) {
         (this._listeners[evt] = this._listeners[evt] || []).push(cb);
@@ -302,6 +309,22 @@ test('showToast applies kind modifier class', () => {
   const t = host._children[0];
   assert.equal(t.classList.contains('mini-toast'), true);
   assert.equal(t.classList.contains('mini-toast--error'), true);
+});
+
+test('showToast exposes ordinary feedback as a polite status', () => {
+  const { shared: s, body } = makeToastSandbox();
+  s.showToast('Saved');
+  const t = body.querySelector('.mini-toast-host')._children[0];
+  assert.equal(t.getAttribute('role'), 'status');
+  assert.equal(t.getAttribute('aria-live'), 'polite');
+});
+
+test('showToast exposes errors as assertive alerts', () => {
+  const { shared: s, body } = makeToastSandbox();
+  s.showToast('Not a valid font-family value', { kind: 'error' });
+  const t = body.querySelector('.mini-toast-host')._children[0];
+  assert.equal(t.getAttribute('role'), 'alert');
+  assert.equal(t.getAttribute('aria-live'), 'assertive');
 });
 
 test('showToast: rAF adds the visible class for the entry transition', () => {
@@ -394,7 +417,12 @@ function makeFinishSandbox(fetchImpl, clipboardImpl) {
     if (sel === '.copy-label') return copyLabel;
     return null;
   };
+  const finishBtn = makeEl();
+  finishBtn.textContent = 'Approve';
+  finishBtn.disabled = false;
+  finishBtn.classList.add('btn-primary');
   const els = {
+    finishBtn,
     waitingDialog: makeEl(),
     waitingHeading: makeEl(),
     waitingMessage: makeEl(),
@@ -404,7 +432,7 @@ function makeFinishSandbox(fetchImpl, clipboardImpl) {
     _copyLabel: copyLabel,
   };
   const win = {};
-  const doc = { cookie: '', getElementById: (id) => els[id] || null };
+  const doc = { cookie: '', getElementById: (id) => els[id] || null, querySelector: () => null };
   const fn = new Function('window', 'document', src + '\nreturn window;');
   fn(win, doc);
   // Wire fetch/navigator into the sandbox window AND globalThis (helper uses bare fetch).
@@ -856,6 +884,32 @@ test('runFinishReview: a not-approved finish clears a countdown left over from a
   assert.equal(win.closeCalls, 0, 'the inherited countdown never closes the tab');
 });
 
+test('runFinishReview: finish payload close_on_approve_after_ms is enough even when /api/config fails (race regression)', async () => {
+  let configCalled = false;
+  const fetch = async (url) => {
+    if (url === '/api/finish') {
+      return {
+        ok: true,
+        json: async () => ({ approved: true, prompt: 'ok', close_on_approve_after_ms: 1500 }),
+      };
+    }
+    if (url === '/api/config') {
+      configCalled = true;
+      return { ok: false, status: 503, json: async () => ({}) };
+    }
+    throw new Error('unexpected fetch ' + url);
+  };
+  const { shared: s, win, els, flush } = makeAutoCloseSandbox(fetch);
+  const result = await s.runFinishReview({});
+  assert.equal(result.approved, true);
+  assert.equal(configCalled, false, 'must not fall back to /api/config when finish carries close_on_approve_after_ms');
+  assert.equal(els.messageEl.textContent, 'Closing in 2s…');
+  flush(1000);
+  assert.equal(els.messageEl.textContent, 'Closing in 1s…');
+  flush(1000);
+  assert.equal(win.closeCalls, 1, 'auto-close runs from finish payload alone');
+});
+
 // ----- auto-close accessibility -----
 
 test('scheduleAutoClose: focuses Cancel and announces the countdown once, not per tick', () => {
@@ -1188,94 +1242,70 @@ test('UI_FONT_PRESETS leads with a default that clears the override', () => {
   assert.equal(shared.UI_FONT_PRESETS[0].stack, '');
 });
 
-// ---- Themes ----
-
-function makeThemeSandbox() {
+test('applyDisplayAttributes mirrors line numbers and long lines for rendered markdown', () => {
   const attrs = {};
-  const classes = new Set();
-  const doc = {
-    cookie: '',
-    documentElement: {
-      style: { setProperty() {}, removeProperty() {} },
-      setAttribute(k, v) { attrs[k] = v; },
-      removeAttribute(k) { delete attrs[k]; },
-      classList: {
-        toggle(name, on) { if (on) classes.add(name); else classes.delete(name); },
-      },
-    },
-  };
-  const win = { matchMedia: () => ({ matches: false }) };
-  new Function('window', 'document', src + '\nreturn window;')(win, doc);
-  return { shared: win.crit.shared, attrs, classes, win };
-}
-
-test('applyThemeChoice: system clears data-theme, built-ins set it without the custom class', () => {
-  const { shared: s, attrs, classes } = makeThemeSandbox();
-  s.applyThemeChoice('dark');
-  assert.equal(attrs['data-theme'], 'dark');
-  assert.equal(classes.has('crit-theme-custom'), false);
-  s.applyThemeChoice('system');
-  assert.equal('data-theme' in attrs, false);
+  const root = { setAttribute: (k, v) => { attrs[k] = v; } };
+  sandbox.document.cookie = '';
+  shared.applyDisplayAttributes(root);
+  assert.deepEqual(attrs, { 'data-line-numbers': 'on', 'data-code-overflow': 'scroll' });
+  sandbox.document.cookie = 'crit-settings=' + encodeURIComponent(JSON.stringify({ lineNumbers: 'off', codeOverflow: 'wrap' }));
+  shared.applyDisplayAttributes(root);
+  assert.deepEqual(attrs, { 'data-line-numbers': 'off', 'data-code-overflow': 'wrap' });
+  sandbox.document.cookie = 'crit-settings=' + encodeURIComponent(JSON.stringify({ codeOverflow: 'sideways' }));
+  shared.applyDisplayAttributes(root);
+  assert.equal(attrs['data-code-overflow'], 'scroll');
 });
 
-test('applyThemeChoice: a community palette sets data-theme and the custom class', () => {
-  const { shared: s, attrs, classes } = makeThemeSandbox();
-  s.applyThemeChoice('dracula');
-  assert.equal(attrs['data-theme'], 'dracula');
-  assert.equal(classes.has('crit-theme-custom'), true);
-  assert.equal(classes.has('crit-theme-light'), false);
+// ----- server stopped: read-only finish button -----
+// makeFinishSandbox loads a fresh crit-shared.js per test, so the stopped flag
+// (module state) does not leak into the other tests in this file.
+const unusedFetch = async () => { throw new Error('unused'); };
+
+test('lockFinishBtnIfStopped leaves the button alone while the server runs', () => {
+  const { shared: s, els } = makeFinishSandbox(unusedFetch, {});
+  assert.equal(s.lockFinishBtnIfStopped(els.finishBtn), false);
+  assert.equal(els.finishBtn.textContent, 'Approve');
+  assert.equal(els.finishBtn.disabled, false);
+  assert.equal(els.finishBtn.classList.contains('btn-primary'), true);
 });
 
-test('applyThemeChoice: a light community palette also gets the light class', () => {
-  const { shared: s, classes } = makeThemeSandbox();
-  s.applyThemeChoice('catppuccin-latte');
-  assert.equal(classes.has('crit-theme-custom'), true);
-  assert.equal(classes.has('crit-theme-light'), true);
+test('showDisconnected locks the finish button as Session complete', () => {
+  const { shared: s, els } = makeFinishSandbox(unusedFetch, {});
+  s.showDisconnected();
+  assert.equal(els.finishBtn.textContent, 'Session complete');
+  assert.equal(els.finishBtn.disabled, true);
+  assert.equal(els.finishBtn.classList.contains('btn-primary'), false);
+
+  els.finishBtn.textContent = 'Approve';
+  els.finishBtn.disabled = false;
+  assert.equal(s.lockFinishBtnIfStopped(els.finishBtn), true);
+  assert.equal(els.finishBtn.textContent, 'Session complete');
+  assert.equal(els.finishBtn.disabled, true);
 });
 
-test('applyThemeChoice falls back to system for an unknown id, so a stale cookie cannot break the palette', () => {
-  const { shared: s, attrs, classes } = makeThemeSandbox();
-  s.applyThemeChoice('dracula');
-  const theme = s.applyThemeChoice('theme-that-was-removed');
-  assert.equal(theme.id, 'system');
-  assert.equal('data-theme' in attrs, false);
-  assert.equal(classes.has('crit-theme-custom'), false);
+test('applyProjectPromptTrustUI does not re-enable the finish button after the server stopped', () => {
+  const { shared: s, els } = makeFinishSandbox(unusedFetch, {});
+  s.showDisconnected();
+  s.applyProjectPromptTrustUI({ project_prompts_untrusted: false }, els.finishBtn);
+  assert.equal(els.finishBtn.disabled, true);
+  assert.equal(els.finishBtn.textContent, 'Session complete');
 });
 
-test('isDarkTheme resolves system against the OS and named palettes against their flag', () => {
-  const { shared: s, win } = makeThemeSandbox();
-  win.matchMedia = () => ({ matches: true }); // OS prefers light
-  s.setSetting('theme', 'system');
-  assert.equal(s.isDarkTheme(), false);
-  win.matchMedia = () => ({ matches: false });
-  assert.equal(s.isDarkTheme(), true);
-  s.setSetting('theme', 'catppuccin-latte');
-  assert.equal(s.isDarkTheme(), false);
-  s.setSetting('theme', 'gruvbox-dark');
-  assert.equal(s.isDarkTheme(), true);
+test('runFinishReview does not POST /api/finish after the server stopped', async () => {
+  let fetched = false;
+  const { shared: s } = makeFinishSandbox(async () => { fetched = true; return { ok: true, json: async () => ({}) }; }, {});
+  s.showDisconnected();
+  const result = await s.runFinishReview({});
+  assert.equal(result, null);
+  assert.equal(fetched, false);
 });
 
-test('every THEMES entry has an id, a label, and a dark flag', () => {
-  assert.ok(shared.THEMES.length >= 4);
-  for (const t of shared.THEMES) {
-    assert.equal(typeof t.id, 'string');
-    assert.ok(t.id.length > 0);
-    assert.equal(typeof t.label, 'string');
-    assert.ok(t.dark === true || t.dark === false || t.dark === null);
-  }
-});
-
-test('every registered palette has a theme.css block, and light ones inherit the light base', () => {
-  const css = fs.readFileSync(path.join(__dirname, '..', 'theme.css'), 'utf8');
-  const lightBase = css.slice(0, css.indexOf('[data-theme="light"] {'));
-  for (const t of shared.THEMES) {
-    if (t.id === 'system') continue;
-    assert.ok(css.includes('[data-theme="' + t.id + '"] {'),
-      'theme.css has no [data-theme="' + t.id + '"] block');
-    if (t.dark === false && t.id !== 'light') {
-      // Without this the palette inherits :root (dark) and renders broken.
-      assert.ok(lightBase.includes('[data-theme="' + t.id + '"],'),
-        t.id + ' is light but is not part of the [data-theme="light"] selector list');
-    }
-  }
+test('runFinishReview does not POST /api/finish when the server stops during the consent check', async () => {
+  let fetched = false;
+  const { shared: s } = makeFinishSandbox(async () => { fetched = true; return { ok: true, json: async () => ({}) }; }, {});
+  const result = await s.runFinishReview({
+    checkConsent: async () => { s.showDisconnected(); return true; },
+  });
+  assert.equal(result, null);
+  assert.equal(fetched, false);
 });

@@ -63,6 +63,7 @@ type Server struct {
 	agentCmd            string
 	currentVersion      string
 	latestVersion       string
+	installationSource  string
 	versionMu           sync.RWMutex
 	staleIntegrations   []StaleIntegration
 	missingIntegrations []string
@@ -73,6 +74,7 @@ type Server struct {
 	projectDir          string
 	homeDir             string
 	cfg                 Config
+	configConfigured    bool
 	reviewPath          string
 	cliArgs             []string     // positional file args; flags (--pr, --range, etc.) are not preserved
 	prList              *PRListCache // 60s cache for picker "Other PRs"
@@ -92,6 +94,8 @@ type Server struct {
 	// SIGINT/SIGTERM cancels them instead of leaking. Set via
 	// SetShutdownCtx; nil in tests, in which case a background context is used.
 	shutdownCtx context.Context
+	// stopDaemon cancels shutdownCtx. Set via SetStopFunc; nil in tests.
+	stopDaemon func()
 	// bgWG tracks long-running background goroutines (e.g. agent subprocess
 	// runners) that must complete before the daemon writes the review file
 	// during shutdown. The shutdown path Wait()s on this with a timeout.
@@ -118,7 +122,7 @@ type Server struct {
 
 // NewServer creates a Server with the given session and configuration.
 func NewServer(session *Session, frontendFS embed.FS, author string, currentVersion string, port int, agentCmd string) (*Server, error) {
-	s := &Server{assets: frontendFS, author: author, agentCmd: agentCmd, currentVersion: currentVersion, port: port, prList: &PRListCache{}, codeFontDiscovery: discoverCodeFontFamilies}
+	s := &Server{assets: frontendFS, author: author, agentCmd: agentCmd, currentVersion: currentVersion, installationSource: detectInstallationSource(), port: port, prList: &PRListCache{}, codeFontDiscovery: discoverCodeFontFamilies}
 	if session != nil {
 		s.session.Store(session)
 	}
@@ -132,6 +136,9 @@ func NewServer(session *Session, frontendFS embed.FS, author string, currentVers
 	mux.HandleFunc("/preview", s.serveIndexHTML())
 	mux.HandleFunc("/preview-content/", s.handlePreviewContent)
 	mux.HandleFunc("/preview-content", s.handlePreviewContent)
+
+	// Theme preview page — static samples, no session needed.
+	mux.HandleFunc("/themes", s.serveHTML("themes.html"))
 
 	// Live-mode routes — NOT wrapped in withReady.
 	mux.HandleFunc("/live", s.serveIndexHTML())
@@ -154,6 +161,7 @@ func NewServer(session *Session, frontendFS embed.FS, author string, currentVers
 	mux.HandleFunc("/live-mode-round-resolve.js", s.serveEmbeddedJS("live-mode-round-resolve.js"))
 	mux.HandleFunc("/live-mode-round-tooltip.js", s.serveEmbeddedJS("live-mode-round-tooltip.js"))
 	mux.HandleFunc("/live-mode.menu-controller.js", s.serveEmbeddedJS("live-mode.menu-controller.js"))
+	mux.HandleFunc("/crit-settings-panes.js", s.serveEmbeddedJS("crit-settings-panes.js"))
 
 	// Session-dependent endpoints (guarded by withReady middleware)
 	mux.HandleFunc("/api/review-cycle", s.withReady(s.handleReviewCycle))
@@ -162,6 +170,7 @@ func NewServer(session *Session, frontendFS embed.FS, author string, currentVers
 	mux.HandleFunc("/api/session", s.withReady(s.handleSession))
 	mux.HandleFunc("/api/project-prompts/trust", s.withReady(s.handleProjectPromptTrust))
 	mux.HandleFunc("/api/finish", s.withReady(s.handleFinish))
+	mux.HandleFunc("/api/shutdown", s.handleShutdown)
 	mux.HandleFunc("/api/events", s.withReady(s.handleEvents))
 	mux.HandleFunc("/api/wait-for-event", s.withReady(s.handleWaitForEvent))
 	mux.HandleFunc("/api/round-complete", s.withReady(s.handleRoundComplete))
@@ -201,6 +210,7 @@ func NewServer(session *Session, frontendFS embed.FS, author string, currentVers
 
 	// Static file serving (repo files need session; embedded assets do not)
 	mux.HandleFunc("/files/", s.withReady(s.handleFiles))
+	mux.Handle(precompressedPrefix, servePrecompressed(frontendFS))
 	mux.Handle("/", http.FileServer(http.FS(frontendFS)))
 
 	s.mux = mux
@@ -355,6 +365,12 @@ func (s *Server) SetShutdownCtx(ctx context.Context) {
 	s.shutdownCtx = ctx
 }
 
+// SetStopFunc wires the cancel func of the daemon's shutdown context, which
+// POST /api/shutdown calls.
+func (s *Server) SetStopFunc(stop func()) {
+	s.stopDaemon = stop
+}
+
 // effectiveCtx returns the daemon shutdown ctx if set, otherwise a background
 // ctx. Used by background goroutines so test paths (which don't run a real
 // daemon and never call SetShutdownCtx) keep working.
@@ -452,7 +468,7 @@ func (s *Server) CheckForUpdates() {
 	s.versionMu.Unlock()
 }
 
-func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) { //nolint:gocyclo // Response reflects multiple independent runtime capabilities.
 	if r.Method != http.MethodGet {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
@@ -462,12 +478,13 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 	s.versionMu.RUnlock()
 	sess := s.session.Load()
 	resp := map[string]interface{}{
-		"version":           s.currentVersion,
-		"latest_version":    latestVersion,
-		"author":            s.author,
-		"agent_cmd_enabled": s.agentCmd != "",
-		"agent_name":        agentName(s.agentCmd),
-		"agent_cmd":         s.agentCmd,
+		"version":             s.currentVersion,
+		"latest_version":      latestVersion,
+		"installation_source": s.installationSource,
+		"author":              s.author,
+		"agent_cmd_enabled":   s.agentCmd != "",
+		"agent_name":          agentName(s.agentCmd),
+		"agent_cmd":           s.agentCmd,
 
 		// Review file path
 		"review_path": s.reviewPath,
@@ -482,11 +499,14 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 		// Language-server features (hover / go-to-definition / find-references). True only when
 		// enabled in config AND gopls is on PATH AND the session has a repo root.
 		"lsp_available": s.lspAvailable(),
+		// Initial view for files with a Document/Diff toggle (markdown) in
+		// git mode: "document" forces document view, anything else keeps the
+		// historical default (diff in git mode, document in file mode).
+		"default_markdown_view": s.cfg.DefaultMarkdownView,
 
 		// Available integrations (always included)
 		"integrations_available": availableIntegrations(),
 	}
-
 	// Auto-close-after-approve delay, in ms. Omitted entirely when unset (or
 	// negative) so the frontend's "key absent" check stays simple.
 	if ms, enabled := s.cfg.CloseOnApproveAfterMsEnabled(); enabled {
@@ -662,12 +682,17 @@ func (s *Server) handleSession(w http.ResponseWriter, r *http.Request) {
 // serveIndexHTML returns a handler that serves the embedded index.html shell.
 // Used for routes (such as /live and /preview) that all render the same shell.
 func (s *Server) serveIndexHTML() http.HandlerFunc {
+	return s.serveHTML("index.html")
+}
+
+// serveHTML serves an embedded HTML page at a clean path (e.g. /themes).
+func (s *Server) serveHTML(name string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
 			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
-		f, err := s.assets.Open("index.html")
+		f, err := s.assets.Open(name)
 		if err != nil {
 			http.Error(w, "not found", http.StatusNotFound)
 			return
@@ -675,7 +700,7 @@ func (s *Server) serveIndexHTML() http.HandlerFunc {
 		defer f.Close()
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		if _, err := io.Copy(w, f); err != nil {
-			log.Printf("serveIndexHTML: %v", err)
+			log.Printf("serveHTML %s: %v", name, err)
 		}
 	}
 }
@@ -1115,8 +1140,7 @@ func (s *Server) handleFileComments(w http.ResponseWriter, r *http.Request) {
 			// WriteFiles), so cross-tab sync would otherwise stall until an
 			// external mutation. Emitting here closes that gap for live pins.
 			sess.Notify(SSEEvent{Type: "comments-changed"})
-			w.WriteHeader(http.StatusCreated)
-			writeJSON(w, c)
+			writeJSONStatus(w, http.StatusCreated, c)
 			return
 		}
 
@@ -1131,8 +1155,7 @@ func (s *Server) handleFileComments(w http.ResponseWriter, r *http.Request) {
 				http.Error(w, "File not found", http.StatusNotFound)
 				return
 			}
-			w.WriteHeader(http.StatusCreated)
-			writeJSON(w, c)
+			writeJSONStatus(w, http.StatusCreated, c)
 			return
 		}
 
@@ -1146,8 +1169,7 @@ func (s *Server) handleFileComments(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "File not found", http.StatusNotFound)
 			return
 		}
-		w.WriteHeader(http.StatusCreated)
-		writeJSON(w, c)
+		writeJSONStatus(w, http.StatusCreated, c)
 
 	default:
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
@@ -1426,8 +1448,7 @@ func handleReplyCRUD(w http.ResponseWriter, r *http.Request, replyID string, ops
 			http.Error(w, "Comment not found", http.StatusNotFound)
 			return
 		}
-		w.WriteHeader(http.StatusCreated)
-		writeJSON(w, reply)
+		writeJSONStatus(w, http.StatusCreated, reply)
 
 	case r.Method == http.MethodPut && replyID != "":
 		r.Body = http.MaxBytesReader(w, r.Body, 10<<20)
@@ -1536,8 +1557,7 @@ func (s *Server) handleReviewComments(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		c := s.session.Load().AddReviewComment(req.Body, req.Author, "")
-		w.WriteHeader(http.StatusCreated)
-		writeJSON(w, c)
+		writeJSONStatus(w, http.StatusCreated, c)
 
 	case http.MethodDelete:
 		s.session.Load().ClearAllComments()
@@ -1712,7 +1732,11 @@ func (s *Server) handleFinish(w http.ResponseWriter, r *http.Request) {
 	// $CRIT_REVIEW_PATH; failures/timeouts are logged and never block finish.
 	s.runFinishHooks(sess, approved, stats)
 
-	writeJSON(w, map[string]any{
+	// Auto-close-after-approve delay travels with the finish payload so the
+	// browser does not need a second /api/config round-trip after approval.
+	// That round-trip races with stopDaemonOnApproval, which stops the daemon
+	// as soon as the approved finish response has been processed.
+	finishResp := map[string]any{
 		"status":       "finished",
 		"prompt":       prompt,
 		"approved":     approved,
@@ -1720,18 +1744,29 @@ func (s *Server) handleFinish(w http.ResponseWriter, r *http.Request) {
 		"next_command": nextCommand,
 		"stats":        stats,
 		"prompt_meta":  promptMeta,
-	})
+	}
+	if ms, enabled := s.cfg.CloseOnApproveAfterMsEnabled(); enabled {
+		finishResp["close_on_approve_after_ms"] = ms
+	}
+	// The finish event below lets a waiting client stop the daemon at once, so
+	// the browser's response must be complete on the wire before it is sent.
+	writeJSONComplete(w, finishResp)
 
 	// Encode approved status into SSE event content as JSON so review-cycle
 	// clients can extract it without string matching on the prompt.
-	eventData, _ := json.Marshal(map[string]any{
+	// Mirror the finish response so review-cycle consumers see the same fields.
+	eventDataMap := map[string]any{
 		"prompt":       prompt,
 		"approved":     approved,
 		"stats":        stats,
 		"comments":     comments,
 		"next_command": nextCommand,
 		"prompt_meta":  promptMeta,
-	})
+	}
+	if ms, enabled := s.cfg.CloseOnApproveAfterMsEnabled(); enabled {
+		eventDataMap["close_on_approve_after_ms"] = ms
+	}
+	eventData, _ := json.Marshal(eventDataMap)
 	sess.Notify(SSEEvent{
 		Type:    "finish",
 		Content: string(eventData),
@@ -1786,7 +1821,45 @@ func listComments(sess *Session, unresolvedOnly bool) []comment.ListedComment {
 }
 
 func buildCommentsListCommand(sess *Session) string {
-	return fmt.Sprintf("crit comments --json %s", shellQuoteArg(sess.CritJSONPath()))
+	return "crit comments --json " + shellQuoteArg(sess.CritJSONPath())
+}
+
+// APIVersion is the HTTP API protocol version returned by GET /api/health as
+// api_version. Bump only for breaking changes (removed/renamed fields or
+// endpoints, changed field meaning, or changed request shape). Additive
+// changes do not require a bump. Clients treat a missing field as version 0.
+const APIVersion = 1
+
+// handleShutdown stops the daemon the way SIGTERM does: in-flight responses
+// complete and browsers receive server-shutdown. It is readiness-gated because
+// an initialising daemon cannot act on the stop until init ends.
+func (s *Server) handleShutdown(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	// Any page script, even a same-origin preview, sends Sec-Fetch-Site or
+	// Origin; only the CLI may stop the daemon.
+	if r.Header.Get("Sec-Fetch-Site") != "" || r.Header.Get("Origin") != "" {
+		http.Error(w, "Forbidden: shutdown is CLI-only", http.StatusForbidden)
+		return
+	}
+	// The caller names the daemon it means, so a stale session entry whose
+	// port now belongs to another daemon cannot stop that one, even while it
+	// is still initialising.
+	if pid, err := strconv.Atoi(r.URL.Query().Get("pid")); err != nil || pid != os.Getpid() {
+		http.Error(w, "pid does not match this daemon", http.StatusConflict)
+		return
+	}
+	if !s.requireReady(w) {
+		return
+	}
+	if s.stopDaemon == nil {
+		http.Error(w, "shutdown not available", http.StatusServiceUnavailable)
+		return
+	}
+	writeJSON(w, map[string]any{"status": "stopping"})
+	s.stopDaemon()
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
@@ -1801,6 +1874,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, map[string]any{
 		"status":          "ok",
 		"browser_clients": browserClients,
+		"api_version":     APIVersion,
 	})
 }
 
@@ -1847,19 +1921,20 @@ func (s *Server) handleReviewCycle(w http.ResponseWriter, r *http.Request) {
 				sess.SetAwaitingFirstReview(false)
 				// Parse the structured finish event data
 				var finishData struct {
-					Prompt      string                  `json:"prompt"`
-					Approved    bool                    `json:"approved"`
-					Stats       map[string]any          `json:"stats"`
-					Comments    []comment.ListedComment `json:"comments"`
-					PromptMeta  *prompt.Meta            `json:"prompt_meta"`
-					NextCommand string                  `json:"next_command"`
+					Prompt                string                  `json:"prompt"`
+					Approved              bool                    `json:"approved"`
+					Stats                 map[string]any          `json:"stats"`
+					Comments              []comment.ListedComment `json:"comments"`
+					PromptMeta            *prompt.Meta            `json:"prompt_meta"`
+					NextCommand           string                  `json:"next_command"`
+					CloseOnApproveAfterMs *int                    `json:"close_on_approve_after_ms"`
 				}
 				json.Unmarshal([]byte(event.Content), &finishData)
 				nextCommand := finishData.NextCommand
 				if nextCommand == "" {
 					nextCommand = session.NextRoundCommand(sess)
 				}
-				writeJSON(w, map[string]any{
+				cycleResp := map[string]any{
 					"status":       "finished",
 					"prompt":       finishData.Prompt,
 					"approved":     finishData.Approved,
@@ -1867,18 +1942,18 @@ func (s *Server) handleReviewCycle(w http.ResponseWriter, r *http.Request) {
 					"stats":        finishData.Stats,
 					"next_command": nextCommand,
 					"prompt_meta":  finishData.PromptMeta,
-				})
+				}
+				if finishData.CloseOnApproveAfterMs != nil {
+					cycleResp["close_on_approve_after_ms"] = *finishData.CloseOnApproveAfterMs
+				}
+				writeJSON(w, cycleResp)
 				return
 			}
 			if event.Type == "server-shutdown" {
 				// Daemon is shutting down before the user finished reviewing.
 				// Tell the client explicitly so it can deny rather than fall
 				// through to the connection-error path and silently approve.
-				// Set Content-Type before WriteHeader — writeJSON sets it
-				// internally, but headers set after WriteHeader are dropped.
-				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(http.StatusServiceUnavailable)
-				writeJSON(w, map[string]any{
+				writeJSONStatus(w, http.StatusServiceUnavailable, map[string]any{
 					"status":   "shutdown",
 					"approved": false,
 					"comments": []comment.ListedComment{},
@@ -1962,6 +2037,11 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 			data, _ := json.Marshal(event)
 			fmt.Fprintf(w, "event: %s\ndata: %s\n\n", event.Type, data)
 			flusher.Flush()
+			// server-shutdown is the last event; returning lets the HTTP
+			// server finish shutting down instead of waiting for the client.
+			if event.Type == "server-shutdown" {
+				return
+			}
 		}
 	}
 }
@@ -2054,8 +2134,7 @@ func (s *Server) handleAttachmentUpload(w http.ResponseWriter, r *http.Request) 
 		originalFilename = sanitizeAttachmentAltText(header.Filename)
 	}
 
-	w.WriteHeader(http.StatusCreated)
-	writeJSON(w, map[string]string{
+	writeJSONStatus(w, http.StatusCreated, map[string]string{
 		"filename":          filename,
 		"original_filename": originalFilename,
 		"url":               "attachments/" + filename,
@@ -2292,8 +2371,7 @@ func (s *Server) handleAgentRequest(w http.ResponseWriter, r *http.Request) {
 		s.runAgentCmd(prompt, comment.ID, filePath)
 	}()
 
-	w.WriteHeader(http.StatusAccepted)
-	writeJSON(w, map[string]any{
+	writeJSONStatus(w, http.StatusAccepted, map[string]any{
 		"status":     "accepted",
 		"comment_id": body.CommentID,
 		"file_path":  filePath,
@@ -2306,7 +2384,7 @@ func buildAgentPrompt(c Comment, filePath string) string {
 	if filePath == "" {
 		b.WriteString("A reviewer left a general comment on this review")
 	} else {
-		b.WriteString(fmt.Sprintf("A reviewer left a comment on %s", filePath))
+		b.WriteString("A reviewer left a comment on " + filePath)
 		if c.StartLine > 0 {
 			if c.EndLine > c.StartLine {
 				b.WriteString(fmt.Sprintf(" (lines %d-%d)", c.StartLine, c.EndLine))
@@ -2427,4 +2505,29 @@ func writeJSON(w http.ResponseWriter, v any) {
 	if err := json.NewEncoder(w).Encode(v); err != nil {
 		log.Printf("writeJSON: encode error: %v", err)
 	}
+}
+
+// writeJSONComplete writes v with a Content-Length and flushes it, so the
+// response is fully delivered even if the process ends right afterwards.
+func writeJSONComplete(w http.ResponseWriter, v any) {
+	var body bytes.Buffer
+	if err := json.NewEncoder(&body).Encode(v); err != nil {
+		log.Printf("writeJSONComplete: encode error: %v", err)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Content-Length", strconv.Itoa(body.Len()))
+	_, _ = w.Write(body.Bytes())
+	if f, ok := w.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+// writeJSONStatus commits a JSON response with an explicit HTTP status.
+// Headers must be set before WriteHeader; writeJSON alone is too late once
+// the response has been committed.
+func writeJSONStatus(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	writeJSON(w, v)
 }

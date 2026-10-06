@@ -58,29 +58,6 @@
     return found ? total : -1;
   }
 
-  // findHunkForLine returns the index of the hunk whose new-side range
-  // contains line (1-based), or -1.
-  function findHunkForLine(hunks, line) {
-    for (let i = 0; i < (hunks || []).length; i++) {
-      const h = hunks[i];
-      if (line >= h.NewStart && line < h.NewStart + h.NewCount) return i;
-    }
-    return -1;
-  }
-
-  // findGapForLine returns {prevIdx, nextIdx} when line (1-based, new side)
-  // falls in the collapsed gap between two adjacent hunks, or null. Leading
-  // and trailing gaps are not covered — callers fall back to the peek popup.
-  function findGapForLine(hunks, line) {
-    for (let i = 1; i < (hunks || []).length; i++) {
-      const prevEnd = hunks[i - 1].NewStart + hunks[i - 1].NewCount;
-      if (line >= prevEnd && line < hunks[i].NewStart) {
-        return { prevIdx: i - 1, nextIdx: i };
-      }
-    }
-    return null;
-  }
-
   // groupLocationsByFile folds a flat reference-location list into per-file
   // groups, preserving order. Each item keeps its index into the flat list so
   // click handlers can address the original location.
@@ -124,30 +101,33 @@
     return window.crit.shared.escapeHTML(s);
   }
 
-  // eligibleLineEl walks up from an event target to the enclosing new-side
-  // .go diff line, returning {lineEl, contentEl} or null. Unified view rows
-  // are .diff-line; split view sides are .diff-split-side — both carry the
-  // same data-diff-* attributes via tagDiffLine.
-  function eligibleLineEl(target) {
+  // eligibleLineEl resolves a pointer event to the new-side .go row under it,
+  // returning {contentEl, path, line} or null. Diffs render inside Pierre's
+  // shadow roots, so the document-level listener sees the host as e.target;
+  // composedPath()[0] is the real element. Rows are [data-content] >
+  // [data-line]; the host carries the file path as data-crit-path.
+  function eligibleLineEl(e) {
+    const target = e.composedPath ? e.composedPath()[0] : e.target;
     if (!target || !target.closest) return null;
-    const contentEl = target.closest('.diff-content');
-    if (!contentEl) return null;
-    const lineEl = contentEl.closest('.diff-line, .diff-split-side');
+    const lineEl = target.closest('[data-content] > [data-line]');
     if (!lineEl) return null;
-    const path = lineEl.dataset.diffFilePath;
+    const root = lineEl.getRootNode();
+    const path = root && root.host && root.host.dataset.critPath;
     if (!path || !/\.go$/.test(path)) return null;
-    if (lineEl.dataset.diffSide === 'old') return null;
-    const line = parseInt(lineEl.dataset.diffLineNum, 10);
+    if (lineEl.closest('code[data-deletions]') || lineEl.dataset.lineType === 'change-deletion') return null;
+    const line = parseInt(lineEl.dataset.line, 10);
     if (!line) return null;
-    return { lineEl: lineEl, contentEl: contentEl, path: path, line: line };
+    return { contentEl: lineEl, path: path, line: line };
   }
 
   // caretCharOffset computes the UTF-16 column under the pointer, or -1.
+  // caretPositionFromPoint only sees into the shadow roots it is handed.
   function caretCharOffset(contentEl, x, y) {
     let node = null;
     let offset = 0;
     if (document.caretPositionFromPoint) {
-      const pos = document.caretPositionFromPoint(x, y);
+      const root = contentEl.getRootNode();
+      const pos = document.caretPositionFromPoint(x, y, { shadowRoots: root && root.host ? [root] : [] });
       if (pos) {
         node = pos.offsetNode;
         offset = pos.offset;
@@ -232,7 +212,7 @@
 
   function onMouseMove(e) {
     if (isDisabled()) return;
-    const hit = eligibleLineEl(e.target);
+    const hit = eligibleLineEl(e);
     if (!hit) {
       // Moving onto the tooltip itself keeps it open (lets users select
       // text) — but drop any pending hover request from the last on-line
@@ -339,7 +319,7 @@
   function onClick(e) {
     if (isDisabled()) return;
     if (!e.metaKey && !e.ctrlKey) return;
-    const hit = eligibleLineEl(e.target);
+    const hit = eligibleLineEl(e);
     if (!hit) return;
     const char = caretCharOffset(hit.contentEl, e.clientX, e.clientY);
     if (char < 0) return;
@@ -724,8 +704,6 @@
   const api = {
     init: init,
     textOffsetIn: textOffsetIn,
-    findHunkForLine: findHunkForLine,
-    findGapForLine: findGapForLine,
     groupLocationsByFile: groupLocationsByFile,
     refSnippet: refSnippet,
   };

@@ -2,17 +2,17 @@
   'use strict';
 
   // ===== Comment Markdown Renderer =====
+  // Fenced code renders plain here: comment HTML is sanitised (token styles
+  // would be stripped), so codeHighlight.upgrade() highlights the mounted
+  // <code class="language-x"> blocks afterwards (see watchCodeBlocks).
   const commentMd = window.markdownit({
-    html: false,
+    html: true,
     linkify: true,
     typographer: true,
-    highlight: function(str, lang) {
-      if (lang && hljs.getLanguage(lang)) {
-        try { return hljs.highlight(str, { language: lang }).value; } catch {}
-      }
-      return '';
-    }
   });
+  // Disable (c)/(r)/(tm) → ©/®/™ replacements so enumerated options render
+  // literally. Keep typographer (smart quotes) and disable only replacements.
+  commentMd.disable('replacements');
 
   // ===== File Reference Inline Rule =====
   commentMd.inline.ruler.push('file_ref', function(state, silent) {
@@ -82,38 +82,26 @@
   // Scroll/expand/flash a comment card located anywhere in the document, given just its id.
   // Distinct from scrollToComment(commentId, filePath) below — that one needs filePath context.
   function scrollToCommentRef(id) {
-    let card = document.querySelector('.comment-card[data-comment-id="' + CSS.escape(id) + '"]');
-    if (!card) {
-      // Line cards live in deferred .file-body — mount the owning file and retry.
-      for (let i = 0; i < files.length; i++) {
-        const f = files[i];
-        const comments = f.comments || [];
-        let found = false;
-        for (let j = 0; j < comments.length; j++) {
-          if (comments[j].id === id) { found = true; break; }
-        }
-        if (!found) continue;
-        const section = document.getElementById('file-section-' + f.path);
-        if (!section) continue;
-        section.open = true;
-        if (f.lazy) {
-          loadLazyFile(section, f, function() { scrollToCommentRef(id); });
-          return;
-        }
-        ensureFileBodyMounted(section, f);
-        card = document.querySelector('.comment-card[data-comment-id="' + CSS.escape(id) + '"]');
-        break;
-      }
+    if (pierreViewActive()) {
+      const owner = files.find(function(f) {
+        return (f.comments || []).some(function(c) { return c.id === id; });
+      });
+      if (owner) pierreJumpToComment(id, owner.path, flashCommentRefCard);
+      return;
     }
+    // Story view: the card is in the chapter pane when its chapter is shown.
+    const card = document.querySelector('.comment-card[data-comment-id="' + CSS.escape(id) + '"]');
     if (!card) return;
-    // Make sure any containing <details> file section is open
-    const section = card.closest('details');
-    if (section && !section.open) section.open = true;
+    flashCommentRefCard(card);
+    card.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  }
+
+  function flashCommentRefCard(card) {
+    const id = card.dataset.commentId;
     if (card.classList.contains('collapsed')) {
       card.classList.remove('collapsed');
       if (typeof commentCollapseOverrides !== 'undefined') commentCollapseOverrides[id] = false;
     }
-    card.scrollIntoView({ behavior: 'smooth', block: 'center' });
     card.classList.remove('comment-ref-flash');
     void card.offsetWidth;
     card.classList.add('comment-ref-flash');
@@ -242,19 +230,31 @@
       return self.renderToken(tokens, idx, options);
     };
   })();
+  const renderCommentMarkdown = commentMd.render.bind(commentMd);
+  commentMd.render = function(src, env) {
+    src = window.crit.commentHtml.normalizeCommentMarkdown(src);
+    return window.crit.commentHtml.sanitize(renderCommentMarkdown(src, env));
+  };
+  const renderInlineCommentMarkdown = commentMd.renderInline.bind(commentMd);
+  commentMd.renderInline = function(src, env) {
+    src = window.crit.commentHtml.normalizeCommentMarkdown(src);
+    return window.crit.commentHtml.sanitize(renderInlineCommentMarkdown(src, env));
+  };
 
   // ===== Document Markdown Renderer =====
+  // Fences are highlighted by Shiki (window.crit.codeHighlight); loadSingleFile
+  // preloads each document's fence grammars before parsing.
   const documentMd = window.markdownit({
     html: true,
     typographer: true,
     linkify: true,
     highlight: function(str, lang) {
-      if (lang && hljs.getLanguage(lang)) {
-        try { return hljs.highlight(str, { language: lang }).value; } catch {}
-      }
-      return '';
+      return window.crit.codeHighlight.html(str, lang);
     }
   });
+  // Disable (c)/(r)/(tm) → ©/®/™ replacements so enumerated options render
+  // literally. Keep typographer (smart quotes) and disable only replacements.
+  documentMd.disable('replacements');
 
   // Add id attributes and anchor links to headings
   const HEADING_LINK_SVG = '<svg class="heading-anchor-icon" viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="m7.775 3.275 1.25-1.25a3.5 3.5 0 1 1 4.95 4.95l-2.5 2.5a3.5 3.5 0 0 1-4.95 0 .751.751 0 0 1 .018-1.042.751.751 0 0 1 1.042-.018 1.998 1.998 0 0 0 2.83 0l2.5-2.5a2.002 2.002 0 0 0-2.83-2.83l-1.25 1.25a.751.751 0 0 1-1.042-.018.751.751 0 0 1-.018-1.042Zm-4.69 9.64a1.998 1.998 0 0 0 2.83 0l1.25-1.25a.751.751 0 0 1 1.042.018.751.751 0 0 1 .018 1.042l-1.25 1.25a3.5 3.5 0 1 1-4.95-4.95l2.5-2.5a3.5 3.5 0 0 1 4.95 0 .751.751 0 0 1-.018 1.042.751.751 0 0 1-1.042.018 1.998 1.998 0 0 0-2.83 0l-2.5 2.5a2.002 2.002 0 0 0 0 2.83Z"></path></svg>';
@@ -337,12 +337,52 @@
   let files = [];         // [{ path, status, fileType, content, diffHunks, comments, lineBlocks, tocItems, collapsed, viewMode }]
   let configAuthor = '';
   let autoViewedPatterns = [];  // config auto_viewed_patterns; applied once per launch (issue #658)
+  let defaultMarkdownView = '';  // config default_markdown_view; 'document' inits markdown to document view in git mode (issue #926)
+
+  // Initial viewMode for a file. File mode always opens document view.
+  // In git mode only files with a Document/Diff toggle (markdown) honor the
+  // default_markdown_view config; everything else stays diff. Anything other
+  // than 'document' (unset, empty, 'diff') keeps the historical default.
+  function initialViewMode(fileType) {
+    if (session.mode !== 'git') return 'document';
+    if (fileType === 'markdown' && defaultMarkdownView === 'document') return 'document';
+    return 'diff';
+  }
 
   let promptTrustConfig = { project_prompts_untrusted: false };
 
   let uiState = 'reviewing';
   let waitingNotApproved = false;
   let hiddenUnresolved = 0;
+  let pendingUpdates = [];
+  let pendingUpdatesVersion = '';
+
+  // Returns true if at least one pending update entry has not been dismissed.
+  // Crit update dismiss is keyed by version; integration dismiss is keyed per-agent
+  // by content hash (so re-prompts when we ship a new template).
+  function hasActivePendingUpdates() {
+    if (!pendingUpdates.length) return false;
+    const critDismissed = getSetting('updatesDismissed', '');
+    const intDismissed = getSetting('dismissedIntegrations', {}) || {};
+    for (let i = 0; i < pendingUpdates.length; i++) {
+      const u = pendingUpdates[i];
+      if (u.kind === 'crit-update') {
+        if (critDismissed !== pendingUpdatesVersion) return true;
+      } else if (u.kind === 'integration') {
+        if (!u.hash || intDismissed[u.agent] !== u.hash) return true;
+      } else if (u.kind === 'missing-integration') {
+        if (!intDismissed['missing:' + u.agent]) return true;
+      } else {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function syncPendingUpdateButtons() {
+    const button = document.getElementById('updateBtn');
+    if (button) button.style.display = hasActivePendingUpdates() ? '' : 'none';
+  }
 
   let reviewComments = []; // review-level (general) comments
   let reviewCommentFormActive = false; // is the review comment form open?
@@ -371,7 +411,7 @@
       } else {
         diffMode = getSetting('diffMode', 'split');
       }
-      renderAllFilesKeepingPlace();
+      renderAllFiles();
     });
   }
   let diffScope = getSetting('diffScope', null); // null = no preference saved yet
@@ -430,6 +470,7 @@
   const ICON_RESOLVE = window.crit.icons.ICON_RESOLVE;
   const ICON_UNRESOLVE = window.crit.icons.ICON_UNRESOLVE;
   const ICON_COMMENT = window.crit.icons.ICON_COMMENT;
+  const ICON_FILE = window.crit.icons.ICON_FILE;
   const ICON_COPY_PATH = window.crit.icons.ICON_COPY_PATH;
   const ICON_COPY_PATH_CHECK = window.crit.icons.ICON_COPY_PATH_CHECK;
 
@@ -456,6 +497,9 @@
 
   function removeForm(key) {
     activeForms = activeForms.filter(function(f) { return f.formKey !== key; });
+    // A reopened composer has the same key but a new model and empty draft.
+    // Do not reuse the old textarea or callbacks after submit/cancel.
+    if (pierreView) pierreView.forgetAnnotation('form:' + key);
   }
 
   function getFormsForFile(filePath) {
@@ -465,19 +509,21 @@
   function findFormForEdit(commentId) {
     return activeForms.find(function(f) { return f.editingId === commentId; });
   }
+
+  // File compose only — edits use createInlineEditor in place of the card.
+  function getFileComposeForm(filePath) {
+    return getFormsForFile(filePath).find(function(f) {
+      return f.scope === 'file' && !f.editingId;
+    });
+  }
   let selectionStart = null;
   let selectionEnd = null;
-  let unifiedVisualStart = null; // visual index range for unified drag (cross-number-space)
-  let unifiedVisualEnd = null;
   let focusedBlockIndex = null;
   let focusedFilePath = null;
   let focusedElement = null; // currently focused navigable element
   let navElements = []; // cached .kb-nav list, rebuilt on render
   // Stable j/k position across re-renders (DOM refs and block indices alone are not enough).
   let keyboardFocusTarget = null; // { filePath, blockIndex?, diffLineNum?, diffSide?, startLine?, endLine? }
-  // Vim-style visual line mode (entered with V).
-  // { kind: 'markdown'|'diff', filePath, anchorStartLine, anchorEndLine, anchorSide }
-  let visualMode = null;
   let changeGroups = [];      // [{elements: [DOM], filePath: string}]
   let currentChangeIdx = -1;
 
@@ -508,10 +554,22 @@
   // Fetch and build file objects from the API for a list of file infos.
   // Files marked as lazy by the backend are returned with metadata only;
   // their content/diff/comments are fetched on demand when expanded.
-  async function loadAllFileData(fileInfos, scope) {
-    const hasLazy = fileInfos.some(function(fi) { return fi.lazy; });
+  // The server's `lazy` flag only marks files it has not pre-loaded, and
+  // scoped sessions (e.g. scope=branch) never set it. Loading every file
+  // up front costs three requests per file — thousands on a large review —
+  // and the browser drops the overflow (ERR_INSUFFICIENT_RESOURCES), which
+  // then rendered as "No changes". Load at most EAGER_FILE_LIMIT files up
+  // front; the rest become lazy placeholders filled on demand. Orphaned
+  // files (comments only) are cheap and always load eagerly.
+  const EAGER_FILE_LIMIT = 25;
 
-    // If no lazy files, load everything eagerly (identical to previous behavior)
+  function loadsEagerly(fi, index) {
+    return !!fi.orphaned || (!fi.lazy && index < EAGER_FILE_LIMIT);
+  }
+
+  async function loadAllFileData(fileInfos, scope) {
+    const hasLazy = fileInfos.some(function(fi, i) { return !loadsEagerly(fi, i); });
+
     if (!hasLazy) {
       return Promise.all(fileInfos.map(function(fi) { return loadSingleFile(fi, scope); }));
     }
@@ -520,10 +578,10 @@
     const eager = [];
     const lazy = [];
     for (let i = 0; i < fileInfos.length; i++) {
-      if (fileInfos[i].lazy) {
-        lazy.push(fileInfos[i]);
-      } else {
+      if (loadsEagerly(fileInfos[i], i)) {
         eager.push(fileInfos[i]);
+      } else {
+        lazy.push(fileInfos[i]);
       }
     }
 
@@ -545,13 +603,11 @@
         previousLineBlocks: null,
         tocItems: [],
         collapsed: false,
-        viewMode: (session.mode === 'git') ? 'diff' : 'document',
+        viewMode: initialViewMode(fi.file_type),
         additions: fi.additions || 0,
         deletions: fi.deletions || 0,
         lazy: true,
         generated: !!fi.generated,
-        diffTooLarge: false,
-        diffLoaded: false,
         fileHash: '',
       };
     });
@@ -560,7 +616,7 @@
   }
 
   // Load a single file's content, comments, and diff from the API.
-  async function loadSingleFile(fi, scope) {
+  async function loadSingleFile(fi, scope, signal) {
     // Orphaned files have no content or diff — only fetch comments
     if (fi.orphaned) {
       const comments = await fetch('/api/file/comments?path=' + enc(fi.path))
@@ -584,8 +640,6 @@
         lazy: false,
         orphaned: true,
         generated: false,
-        diffTooLarge: false,
-        diffLoaded: false,
         fileHash: '',
       };
     }
@@ -596,21 +650,26 @@
     if (diffCommit) {
       diffUrl += '&commit=' + enc(diffCommit);
     }
-    if (ignoreWhitespace) {
+    // Story references use raw-diff hunk coordinates.
+    if (ignoreWhitespace && !storyNeedsRawDiff()) {
       diffUrl += '&w=1';
     }
     const [fileRes, commentsRes, diffRes] = await Promise.all([
-      fetch('/api/file?path=' + enc(fi.path)).then(function(r) { return r.ok ? r.json() : { content: '' }; }).catch(function() { return { content: '' }; }),
-      fetch('/api/file/comments?path=' + enc(fi.path)).then(function(r) { return r.ok ? r.json() : []; }).catch(function() { return []; }),
-      fetch(diffUrl).then(function(r) { return r.ok ? r.json() : { hunks: [] }; }).catch(function() { return { hunks: [] }; }),
+      fetch('/api/file?path=' + enc(fi.path), { signal }).then(function(r) { return r.ok ? r.json() : { content: '' }; }).catch(function() { return { content: '' }; }),
+      fetch('/api/file/comments?path=' + enc(fi.path), { signal }).then(function(r) { return r.ok ? r.json() : []; }).catch(function() { return []; }),
+      fetch(diffUrl, { signal }).then(function(r) { return r.ok ? r.json() : { hunks: [] }; }).catch(function() { return { hunks: [] }; }),
     ]);
+    if (signal && signal.aborted) return null;
+    const content = Object.prototype.hasOwnProperty.call(diffRes, 'content')
+      ? diffRes.content
+      : (fileRes.content || '');
 
     const f = {
       path: fi.path,
       oldPath: fi.old_path || '',
       status: fi.status,
       fileType: fi.file_type,
-      content: fileRes.content || '',
+      content: content,
       previousContent: diffRes.previous_content || '',
       comments: Array.isArray(commentsRes) ? commentsRes : [],
       diffHunks: diffRes.hunks || [],
@@ -619,7 +678,7 @@
       tocItems: [],
       collapsed: fi.status === 'deleted' || fi.generated === true ||
         (fi.status === 'renamed' && !fi.additions && !fi.deletions),
-      viewMode: (session.mode === 'git') ? 'diff' : 'document',
+      viewMode: initialViewMode(fi.file_type),
       additions: fi.additions || 0,
       deletions: fi.deletions || 0,
       lazy: false,
@@ -628,32 +687,17 @@
       fileHash: fileRes.file_hash || '',
     };
 
-    // Mark large diffs for deferred rendering
-    let diffLineCount = 0;
-    for (let h = 0; h < f.diffHunks.length; h++) {
-      diffLineCount += (f.diffHunks[h].Lines || []).length;
-    }
-    f.diffTooLarge = diffLineCount > 1000;
-    f.diffLoaded = !f.diffTooLarge;
-
-    // Pre-highlight code and markdown files for diff rendering
-    if (f.fileType === 'code' || f.fileType === 'markdown') {
-      f.highlightCache = preHighlightFile(f);
-      f.lang = langFromPath(f.path);
-    }
-
-    // In file mode, build line blocks so code files render as document view
-    if (f.fileType === 'code' && session.mode !== 'git') {
-      f.lineBlocks = buildCodeLineBlocks(f);
-    }
-
-    // Parse markdown content into line blocks
+    // Parse markdown content into line blocks. Fenced code is tokenized in
+    // Pierre's workers first, so the blocks render highlighted.
     if (f.fileType === 'markdown') {
-      const parsed = parseMarkdown(f.content);
+      const current = parseMarkdownTokens(f.content);
+      const previous = f.previousContent ? parseMarkdownTokens(f.previousContent) : null;
+      await window.crit.codeHighlight.prime(fencesIn(current).concat(previous ? fencesIn(previous) : []));
+      const parsed = buildMarkdown(current, f.content);
       f.lineBlocks = parsed.blocks;
       f.tocItems = parsed.tocItems;
-      if (f.previousContent) {
-        f.previousLineBlocks = parseMarkdown(f.previousContent).blocks;
+      if (previous) {
+        f.previousLineBlocks = buildMarkdown(previous, f.previousContent).blocks;
       }
     }
 
@@ -733,6 +777,11 @@
     saveViewedState();
     updateViewedCount();
     updateTreeViewedState();
+    if (pierreView && pierreViewActive()) {
+      // Header is rebuilt by the item update (checkbox state included).
+      pierreView.setCollapsed(file, file.viewed ? true : file.collapsed);
+      return;
+    }
     // Update the checkbox in the file header
     const section = document.getElementById('file-section-' + filePath);
     if (section) {
@@ -792,6 +841,7 @@
 
   // ===== Init =====
   async function init() {
+    watchCodeBlocks();
     initTheme();
     initWidth();
     // Code font is a pure CSS-variable override; no mode-specific work here,
@@ -799,8 +849,14 @@
     if (window.crit && window.crit.shared) {
       window.crit.shared.applyCodeFontFromCookie();
       window.crit.shared.applyUIFontFromCookie();
+      window.crit.shared.applyDisplayAttributes();
     }
     initSidebarWidths();
+    setFileTreeCollapsed(getSetting('fileTree', 'open') === 'collapsed');
+    // Comments panel starts hidden (no persistence yet, unlike file tree).
+    // Animation mirrors the left sidebar slide; persistence can be added later
+    // by reading getSetting('commentsPanel') here.
+    setCommentsPanelCollapsed(true);
 
     // Measure actual header height and set CSS variable for sticky offsets
     function updateHeaderHeight() {
@@ -810,8 +866,7 @@
     updateHeaderHeight();
     window.addEventListener('resize', updateHeaderHeight);
 
-    document.getElementById('filesContainer').innerHTML =
-      '<div class="loading" style="padding: 40px; text-align: center; color: var(--crit-editor-fg-muted);">Loading...</div>';
+    showFilesMessage('Loading...');
 
     const initialResponses = await Promise.all([
       fetchWhenReady('/api/session' + (diffScope ? '?scope=' + enc(diffScope) : '')),
@@ -832,6 +887,7 @@
 
     // Config
     autoViewedPatterns = Array.isArray(configRes.auto_viewed_patterns) ? configRes.auto_viewed_patterns : [];
+    defaultMarkdownView = configRes.default_markdown_view === 'document' ? 'document' : '';
     configAuthor = configRes.author || '';
     agentEnabled = configRes.agent_cmd_enabled || false;
     agentName = configRes.agent_name || 'agent';
@@ -853,6 +909,46 @@
       project_prompt_content_hash: configRes.project_prompt_content_hash || '',
     };
     window.crit.shared.applyProjectPromptTrustUI(promptTrustConfig, document.getElementById('finishBtn'));
+
+    // Update notifications (Crit release + stale integrations)
+    pendingUpdates = [];
+    const hasCritUpdate = !configRes.no_update_check && configRes.latest_version && configRes.version && configRes.latest_version !== configRes.version;
+    if (hasCritUpdate) {
+      pendingUpdates.push({
+        kind: 'crit-update',
+        version: configRes.latest_version,
+        label: 'Crit ' + configRes.latest_version + ' available',
+        labelUrl: 'https://github.com/tomasz-tomczyk/crit/releases/tag/v' + configRes.latest_version,
+        hint: 'Open Updates for release-specific update instructions'
+      });
+    }
+    if (configRes.stale_integrations) {
+      configRes.stale_integrations.forEach(function(si) {
+        // Capitalize agent name for display
+        const name = si.agent.replace(/\b\w/g, function(c) { return c.toUpperCase(); }).replace(/-/g, ' ');
+        pendingUpdates.push({
+          kind: 'integration',
+          agent: si.agent,
+          hash: si.hash || '',
+          label: name + ' plugin outdated',
+          hint: si.hint
+        });
+      });
+    }
+    if (configRes.missing_integrations) {
+      configRes.missing_integrations.forEach(function(agent) {
+        const name = agent.replace(/\b\w/g, function(c) { return c.toUpperCase(); }).replace(/-/g, ' ');
+        pendingUpdates.push({
+          kind: 'missing-integration',
+          agent: agent,
+          label: name + ' detected — install integration',
+          hint: 'crit install ' + agent
+        });
+      });
+    }
+
+    pendingUpdatesVersion = configRes.latest_version || configRes.version || '';
+    syncPendingUpdateButtons();
 
     // Header context: branch name in git mode, filename in single-file file mode
     if (session.mode === 'git' && session.branch) {
@@ -880,7 +976,7 @@
       }
     } else if (session.mode !== 'git' && session.files && session.files.length === 1) {
       document.getElementById('branchContext').style.display = '';
-      document.querySelector('.branch-icon').innerHTML = '<svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor"><path fill-rule="evenodd" d="M3.75 1.5a.25.25 0 0 0-.25.25v12.5c0 .138.112.25.25.25h8.5a.25.25 0 0 0 .25-.25V6H9.75A1.75 1.75 0 0 1 8 4.25V1.5H3.75zm5.75.56v2.19c0 .138.112.25.25.25h2.19L9.5 2.06zM2 1.75C2 .784 2.784 0 3.75 0h5.086c.464 0 .909.184 1.237.513l3.414 3.414c.329.328.513.773.513 1.237v8.086A1.75 1.75 0 0 1 12.25 15h-8.5A1.75 1.75 0 0 1 2 13.25V1.75z"/></svg>';
+      document.querySelector('.branch-icon').innerHTML = '<svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor"><path fill-rule="evenodd" d="M3.75 1.5a.25.25 0 0 0-.25.25v11.5c0 .138.112.25.25.25h8.5a.25.25 0 0 0 .25-.25V6H9.75A1.75 1.75 0 0 1 8 4.25V1.5H3.75zm5.75.56v2.19c0 .138.112.25.25.25h2.19L9.5 2.06zM2 1.75C2 .784 2.784 0 3.75 0h5.086c.464 0 .909.184 1.237.513l3.414 3.414c.329.328.513.773.513 1.237v8.086A1.75 1.75 0 0 1 12.25 15h-8.5A1.75 1.75 0 0 1 2 13.25V1.75z"/></svg>';
       document.getElementById('branchName').textContent = session.files[0].path.split('/').pop();
       const headerCopyBtn = document.createElement('button');
       headerCopyBtn.className = 'header-copy-path';
@@ -980,6 +1076,9 @@
     applyAutoViewedOnce(autoViewedPatterns);
     updateDiffModeToggle();
     renderFileTree();
+    // The Pierre bundle loads as an ES module in parallel with this script.
+    if (window.critPierreReady) await window.critPierreReady;
+    applyCritPalette();
     renderAllFiles();
     buildToc();
     updateCommentCount();
@@ -1019,89 +1118,21 @@
     }
   }
 
-  // ===== Syntax Highlighting for Diffs =====
-  // Most extensions are resolved via hljs's built-in alias system
-  // (e.g. .feature → gherkin, .md → markdown, .tsx → typescript, .toml → ini,
-  // .scss → scss, .h/.hpp → c/cpp, .yml → yaml, .kt → kotlin, .rb → ruby,
-  // .dockerfile → dockerfile, .makefile → makefile). Only extensions that hljs
-  // does NOT cover via aliases need entries here.
-  const EXT_OVERRIDES = {
-    tf: 'hcl',         // Terraform — hljs has no .tf alias
-    htm: 'xml',        // hljs aliases html but not htm
-    svg: 'xml',
-    cs: 'csharp',
-    sh: 'bash',
-    zig: 'zig',        // not a built-in alias in our bundle
-    md: 'markdown',    // normalize: callers compare lang against 'markdown'
-    heex: 'heex',
-    leex: 'heex',
-    rake: 'ruby',      // hljs has no .rake alias (Rakefiles are Ruby)
-  };
-  // Files identified by basename rather than extension.
-  const BASENAME_LANG = {
-    dockerfile: 'dockerfile',
-    makefile: 'makefile',
-    gemfile: 'ruby',
-    rakefile: 'ruby',
-  };
-  function langFromPath(filePath) {
-    if (!filePath) return null;
-    const base = filePath.split('/').pop() || '';
-    const baseLower = base.toLowerCase();
-    // Pure basename (no extension) — Dockerfile, Makefile, etc.
-    if (!baseLower.includes('.') && BASENAME_LANG[baseLower]) {
-      return BASENAME_LANG[baseLower];
-    }
-    const ext = baseLower.includes('.') ? baseLower.split('.').pop() : '';
-    if (ext && EXT_OVERRIDES[ext]) return EXT_OVERRIDES[ext];
-    if (ext && hljs.getLanguage(ext)) return ext;
-    // Fall back to basename match (catches Dockerfile.something edge cases too).
-    return BASENAME_LANG[baseLower] || null;
-  }
-
-  // Pre-highlight file content and return array of highlighted lines (1-indexed).
-  // highlightedLines[lineNum] = highlighted HTML for that line.
-  function preHighlightFile(file) {
-    if (!file.content) return null;
-    const lang = langFromPath(file.path);
-    if (!lang || !hljs.getLanguage(lang)) return null;
-    try {
-      const highlighted = hljs.highlight(file.content, { language: lang, ignoreIllegals: true }).value;
-      const htmlLines = splitHighlightedCode(highlighted);
-      const rawLines = file.content.split('\n');
-      // Return 1-indexed: result[1] = first line
-      const result = [null]; // index 0 unused
-      for (let i = 0; i < htmlLines.length; i++) {
-        result.push({ html: htmlLines[i], raw: rawLines[i] });
-      }
-      return result;
-    } catch {
-      return null;
-    }
-  }
-
-  // Get highlighted HTML for a single diff line.
-  // Uses pre-highlighted cache for new-side lines, falls back to per-line for old-side.
-  // The cache is keyed by working-tree line number, but in branch/staged/commit-pinned
-  // diffs the diff's NewNum may address a different revision. Verify the cached source
-  // line matches `content` before trusting the cache hit.
-  function highlightDiffLine(content, lineNum, side, highlightCache, lang) {
-    if (highlightCache && lineNum > 0 && side !== 'old') {
-      const entry = highlightCache[lineNum];
-      if (entry && entry.raw === content) return entry.html;
-    }
-    if (lang && hljs.getLanguage(lang)) {
-      try {
-        return hljs.highlight(content, { language: lang, ignoreIllegals: true }).value;
-      } catch {}
-    }
-    return escapeHtml(content);
-  }
-
   // ===== Markdown Parsing =====
-  function parseMarkdown(content) {
+  function parseMarkdownTokens(content) {
+    return documentMd.parse(rewriteFrontmatterAsYamlFence(content), {});
+  }
+
+  function fencesIn(tokens) {
+    return tokens.filter(function(t) { return t.type === 'fence'; }).map(function(t) {
+      return { code: t.content, lang: t.info.trim().split(/\s+/)[0] };
+    }).filter(function(f) { return f.lang && f.lang !== 'mermaid'; });
+  }
+
+  // Heading slugs are assigned while rendering, so the counter resets here,
+  // right before this synchronous build.
+  function buildMarkdown(tokens, content) {
     headingSlugCounter.clear();
-    const tokens = documentMd.parse(content, {});
     const blocks = buildLineBlocks(tokens, documentMd, content);
     const tocItems = extractTocItems(tokens);
     return { blocks, tocItems };
@@ -1122,9 +1153,8 @@
   }
 
   // Line-block building — extracted to crit-line-blocks.js (window.crit.lineBlocks)
-  const splitHighlightedCode = window.crit.lineBlocks.splitHighlightedCode;
-  const buildCodeLineBlocks = window.crit.lineBlocks.buildCodeLineBlocks;
   const buildLineBlocks = window.crit.lineBlocks.buildLineBlocks;
+  const rewriteFrontmatterAsYamlFence = window.crit.lineBlocks.rewriteFrontmatterAsYamlFence;
 
   // ===== Utility Functions =====
   function processTaskLists(html) {
@@ -1182,26 +1212,8 @@
 
   // ===== File Tree Sidebar =====
   let activeTreePath = null;
-  let treeObserver = null;
-  let bodyMountObserver = null;
   let ignoreTreeObserverUntil = 0;
-  let ignoreBodyMountObserverUntil = 0;
-  let bodyMountSuppressTimer = null;
   const treeFolderState = {}; // { 'src': true, 'src/components': false } — true = collapsed
-
-  // Suppress observer-driven mounts briefly (e.g. during scrollToFile) so
-  // adjacent bodies don't push the target out of view. When the window
-  // expires, remount anything still visible — IntersectionObserver will not
-  // re-fire for elements that stayed intersecting while we ignored callbacks.
-  function suppressBodyMountObserver(ms) {
-    ignoreBodyMountObserverUntil = Date.now() + ms;
-    if (bodyMountSuppressTimer) clearTimeout(bodyMountSuppressTimer);
-    bodyMountSuppressTimer = setTimeout(function() {
-      bodyMountSuppressTimer = null;
-      if (Date.now() < ignoreBodyMountObserverUntil) return;
-      mountVisibleDeferredBodies();
-    }, ms + 10);
-  }
 
   function buildFileTree(fileList) {
     // Build a nested tree from flat paths
@@ -1248,10 +1260,12 @@
     const panel = document.getElementById('fileTreePanel');
     if (files.length <= 1 && session.mode !== 'git') {
       panel.style.display = 'none';
+      syncSidebarToggleVisibility();
       renderMobileFilePicker();
       return;
     }
     panel.style.display = '';
+    syncSidebarToggleVisibility();
 
     // Stats
     let totalAdd = 0, totalDel = 0;
@@ -1275,16 +1289,12 @@
       collapseBtn.innerHTML = '<svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor"><path d="M4.22 3.22a.75.75 0 0 1 1.06 0L8 5.94l2.72-2.72a.75.75 0 1 1 1.06 1.06l-3.25 3.25a.75.75 0 0 1-1.06 0L4.22 4.28a.75.75 0 0 1 0-1.06zm0 5a.75.75 0 0 1 1.06 0L8 10.94l2.72-2.72a.75.75 0 1 1 1.06 1.06l-3.25 3.25a.75.75 0 0 1-1.06 0L4.22 9.28a.75.75 0 0 1 0-1.06z"/></svg>';
       collapseBtn.addEventListener('click', function() {
         const anyExpanded = files.some(function(f) { return !f.collapsed; });
-        for (let i = 0; i < files.length; i++) {
-          files[i].collapsed = anyExpanded;
-        }
-        const sections = document.querySelectorAll('.file-section');
-        for (let i = 0; i < sections.length; i++) {
-          sections[i].open = !anyExpanded;
-        }
-        if (!anyExpanded) {
-          // Re-attach observer so it fires for newly visible sections and mounts their bodies.
-          setupBodyMountObserver();
+        if (pierreViewActive() && pierreView) {
+          pierreView.setAllCollapsed(files, anyExpanded);
+        } else {
+          for (let i = 0; i < files.length; i++) {
+            files[i].collapsed = anyExpanded;
+          }
         }
         collapseBtn.title = anyExpanded ? 'Expand all files' : 'Collapse all files';
         collapseBtn.classList.toggle('all-collapsed', anyExpanded);
@@ -1305,9 +1315,6 @@
     conversationSection.appendChild(buildReviewConversationTreeRow());
 
     renderTreeNode(body, tree, 0, '');
-
-    // Set up intersection observer for active file tracking
-    setupTreeObserver();
 
     renderMobileFilePicker();
   }
@@ -1343,10 +1350,7 @@
     if (!select._mobilePickerBound) {
       select._mobilePickerBound = true;
       select.addEventListener('change', function() {
-        const sectionEl = document.getElementById('file-section-' + select.value);
-        if (sectionEl) {
-          sectionEl.scrollIntoView({ block: 'start', behavior: 'smooth' });
-        }
+        scrollToFile(select.value);
       });
     }
   }
@@ -1369,7 +1373,7 @@
 
   function fileStatusIcon(status) {
     // GitHub-style: document icon with colored +/- badge
-    const doc = '<path fill-rule="evenodd" d="M3.75 1.5a.25.25 0 0 0-.25.25v12.5c0 .138.112.25.25.25h8.5a.25.25 0 0 0 .25-.25V6H9.75A1.75 1.75 0 0 1 8 4.25V1.5H3.75zm5.75.56v2.19c0 .138.112.25.25.25h2.19L9.5 2.06zM2 1.75C2 .784 2.784 0 3.75 0h5.086c.464 0 .909.184 1.237.513l3.414 3.414c.329.328.513.773.513 1.237v8.086A1.75 1.75 0 0 1 12.25 15h-8.5A1.75 1.75 0 0 1 2 13.25V1.75z"/>';
+    const doc = '<path fill-rule="evenodd" d="M3.75 1.5a.25.25 0 0 0-.25.25v11.5c0 .138.112.25.25.25h8.5a.25.25 0 0 0 .25-.25V6H9.75A1.75 1.75 0 0 1 8 4.25V1.5H3.75zm5.75.56v2.19c0 .138.112.25.25.25h2.19L9.5 2.06zM2 1.75C2 .784 2.784 0 3.75 0h5.086c.464 0 .909.184 1.237.513l3.414 3.414c.329.328.513.773.513 1.237v8.086A1.75 1.75 0 0 1 12.25 15h-8.5A1.75 1.75 0 0 1 2 13.25V1.75z"/>';
     if (status === 'added' || status === 'untracked') {
       return '<svg class="tree-file-status-icon added" viewBox="0 0 16 16">' + doc +
         '<rect x="8" y="8" width="7" height="7" rx="1.5" fill="var(--crit-green)"/>' +
@@ -1398,8 +1402,11 @@
   function renderTreeNode(container, node, depth, pathPrefix) {
     const folderSVG = '<svg viewBox="0 0 16 16" fill="currentColor"><path d="M1.75 1A1.75 1.75 0 0 0 0 2.75v10.5C0 14.216.784 15 1.75 15h12.5A1.75 1.75 0 0 0 16 13.25v-8.5A1.75 1.75 0 0 0 14.25 3H7.5a.25.25 0 0 1-.2-.1l-.9-1.2C6.07 1.26 5.55 1 5 1H1.75Z"/></svg>';
 
-    // Render subdirectories
-    const dirs = Object.keys(node.children).sort();
+    // Render subdirectories. Sort on the first segment like fileSortComparator,
+    // so a collapsed 'a/b' still precedes its sibling 'a.c' as in the list.
+    const dirs = Object.keys(node.children).sort(function(a, b) {
+      return pathCompare(a.split('/')[0], b.split('/')[0]);
+    });
     for (let d = 0; d < dirs.length; d++) {
       const dirName = dirs[d];
       const fullPath = pathPrefix ? pathPrefix + '/' + dirName : dirName;
@@ -1510,12 +1517,17 @@
     }
   }
 
-  function updateTreeCommentBadges() {
-    const allFiles = document.querySelectorAll('.tree-file');
+  // Unresolved-comment badges in the tree. Pass a path to update just that
+  // row (per-file changes; a full pass walks every row of a large tree).
+  function updateTreeCommentBadges(onlyPath) {
+    const allFiles = onlyPath
+      ? document.querySelectorAll('.tree-file[data-tree-path="' + CSS.escape(onlyPath) + '"]')
+      : document.querySelectorAll('.tree-file');
+    const byPath = new Map(files.map(function(f) { return [f.path, f]; }));
     for (let i = 0; i < allFiles.length; i++) {
       const el = allFiles[i];
       const path = el.dataset.treePath;
-      const file = getFileByPath(path);
+      const file = byPath.get(path);
       if (!file) continue;
       let badge = el.querySelector('.tree-comment-badge');
       const count = file.comments.filter(function(c) { return !c.resolved; }).length;
@@ -1560,363 +1572,986 @@
     }
   }
 
-  function setupTreeObserver() {
-    if (treeObserver) treeObserver.disconnect();
-    const sections = document.querySelectorAll('.file-section[id]');
-    const reviewSection = document.getElementById('reviewConversation');
-    if (sections.length === 0 && !reviewSection) return;
-
-    treeObserver = new IntersectionObserver(function(entries) {
-      // Skip observer updates briefly after a manual scrollToFile click
-      if (Date.now() < ignoreTreeObserverUntil) return;
-      // Find the topmost visible section
-      let bestPath = null;
-      let bestTop = Infinity;
-      for (let i = 0; i < entries.length; i++) {
-        if (entries[i].isIntersecting) {
-          const top = entries[i].boundingClientRect.top;
-          if (top < bestTop) {
-            bestTop = top;
-            const id = entries[i].target.id;
-            bestPath = id === 'reviewConversation'
-              ? REVIEW_CONVERSATION_PATH
-              : id.replace('file-section-', '');
-          }
-        }
-      }
-      if (bestPath) updateTreeActive(bestPath);
-    }, { rootMargin: '-60px 0px -70% 0px' });
-
-    if (reviewSection && !reviewSection.hidden) {
-      treeObserver.observe(reviewSection);
-    }
-    for (let i = 0; i < sections.length; i++) {
-      treeObserver.observe(sections[i]);
-    }
-  }
-
-  function setupBodyMountObserver() {
-    if (bodyMountObserver) bodyMountObserver.disconnect();
-    const sections = document.querySelectorAll('.file-section[id]');
-    if (sections.length === 0) return;
-
-    bodyMountObserver = new IntersectionObserver(function(entries) {
-      // Skip observer-driven mounts briefly after a manual scrollToFile so the
-      // requested file doesn't get pushed out of view by adjacent bodies mounting.
-      if (Date.now() < ignoreBodyMountObserverUntil) return;
-      let mountedAny = false;
-      for (let i = 0; i < entries.length; i++) {
-        if (!entries[i].isIntersecting) continue;
-        const section = entries[i].target;
-        if (!section.open) continue;
-        const path = section.id.replace('file-section-', '');
-        const file = getFileByPath(path);
-        if (!file) continue;
-        if (file.lazy) {
-          loadLazyFile(section, file);
-        } else {
-          mountDeferredBody(section, file);
-          mountedAny = true;
-        }
-      }
-      if (mountedAny) {
-        renderMermaidBlocks();
-        rebuildNavList();
-        applyHideResolved();
-      }
-    }, { rootMargin: '100% 0px 100% 0px' });
-
-    for (let i = 0; i < sections.length; i++) {
-      bodyMountObserver.observe(sections[i]);
-    }
-  }
-
-  function mountVisibleDeferredBodies() {
-    const sections = document.querySelectorAll('.file-section[id]');
-    if (sections.length === 0) return;
-    const windowHeight = window.innerHeight || document.documentElement.clientHeight;
-    let mountedAny = false;
-    for (let i = 0; i < sections.length; i++) {
-      const section = sections[i];
-      if (!section.open) continue;
-      const rect = section.getBoundingClientRect();
-      if (rect.bottom < -windowHeight || rect.top > windowHeight * 2) continue;
-      const path = section.id.replace('file-section-', '');
-      const file = getFileByPath(path);
-      if (!file) continue;
-      if (file.lazy) {
-        loadLazyFile(section, file);
-      } else {
-        mountDeferredBody(section, file);
-        mountedAny = true;
-      }
-    }
-    if (mountedAny) {
-      renderMermaidBlocks();
-      rebuildNavList();
-      applyHideResolved();
-    }
-  }
-
-  function scrollToFile(filePath) {
-    const sectionEl = document.getElementById('file-section-' + filePath);
-    if (!sectionEl) return;
-    // Uncollapse if collapsed
+  async function scrollToFile(filePath) {
+    // The tree remains available while a scope/view reload rebuilds the list.
+    // Preserve a click made during that reload instead of dropping it when
+    // the old viewer has already been disposed.
+    while (reloadInFlight) await reloadInFlight;
+    if (!pierreView || !pierreViewActive()) return;
     const file = getFileByPath(filePath);
-    if (file) file.collapsed = false;
-    sectionEl.open = true;
-    // toggle handler mounts deferred bodies; call explicitly so layout exists before scroll
-    if (file) {
-      if (file.lazy) {
-        // Scroll to header immediately while loading; re-scroll to the loaded section once
-        // the body mounts so the user lands reliably on the requested file.
-        sectionEl.scrollIntoView({ block: 'start', behavior: 'instant' });
-        loadLazyFile(sectionEl, file, function onLoaded(newSection) {
-          const el = newSection || document.getElementById('file-section-' + filePath);
-          if (el) el.scrollIntoView({ block: 'start', behavior: 'instant' });
-        });
-      } else {
-        ensureFileBodyMounted(sectionEl, file);
-      }
-    }
-    // Suppress observers briefly so adjacent bodies mounting don't push the
-    // requested file out of view after we scroll to it.
-    ignoreTreeObserverUntil = Date.now() + 200;
-    suppressBodyMountObserver(500);
-    if (!file || !file.lazy) {
-      sectionEl.scrollIntoView({ block: 'start', behavior: 'instant' });
-    }
+    if (file && file.collapsed) pierreView.setCollapsed(file, false);
+    ignoreTreeObserverUntil = Date.now() + 400;
     updateTreeActive(filePath);
+    return pierreView.scrollToFile(filePath);
   }
 
-  // ===== Render All File Sections =====
   function renderAllFiles() {
-    const container = document.getElementById('filesContainer');
-    container.innerHTML = '';
-
-    for (const f of files) {
-      container.appendChild(renderFileSection(f));
+    if (!storyActive()) {
+      renderPierreFiles();
+      return;
     }
-
-    // Render mermaid diagrams
-    renderMermaidBlocks();
-
-    // Render the review brief and inline Review Conversation section above
-    // filesContainer
+    // Story view renders chapters in its own pane and the review list is
+    // hidden; drop the list until the reader switches back to Diff.
+    disposePierreView();
+    document.getElementById('filesContainer').replaceChildren();
     renderReviewBrief();
     renderReviewConversation();
-
-    // Re-attach intersection observers for file tree active tracking and
-    // deferred body mounting (keeps large reviews fast while leaving files open).
-    setupTreeObserver();
-    setupBodyMountObserver();
-    // Mount bodies that are already visible so first paint doesn't show empty
-    // open sections while the observer fires.
-    mountVisibleDeferredBodies();
     rebuildNavList();
     applyHideResolved();
   }
 
-  // A full rebuild hands back sections whose bodies are deferred, so every file
-  // the reader had already scrolled past collapses to nothing, the document
-  // ends up shorter than the current offset, and the browser clamps to the top.
-  // Use this for view toggles that must rebuild diffs (split/unified, rendered
-  // diff) but should leave the reader where they were. Remounts only bodies at
-  // or above the reading position — below-fold stays deferred — and pins the
-  // mid-viewport line (falling back to the topmost intersecting file section).
-  // Not for hide-resolved (CSS + highlight sync) or initial load / scope change.
-  function renderAllFilesKeepingPlace() {
-    const mounted = mountedFilePaths();
-    const sectionAnchor = topVisibleSectionAnchor();
-    const lineAnchor = readingLineAnchor();
+  // ===== Pierre review view (the review list, git and files mode) =====
+  // @pierre/diffs CodeView owns the multi-file surface: rendering,
+  // virtualization, Shiki highlighting (worker pool), word diffs, sticky
+  // headers and hunk expansion. Crit keeps the product model (comments,
+  // forms, drafts, viewed, keyboard) and hands Pierre annotations, a custom
+  // header and callbacks via window.crit.pierreView. See docs/frontend-js.md.
+  let pierreView = null;
+  let pierreWorkerController = null;
+  let pierreUnsubscribeTree = null;
 
-    renderAllFiles();
-
-    const remountThrough = remountThroughIndex(sectionAnchor, lineAnchor);
-    let remounted = false;
-    for (let i = 0; i < mounted.length; i++) {
-      const path = mounted[i];
-      const idx = files.findIndex(function(f) { return f.path === path; });
-      if (remountThrough >= 0 && idx > remountThrough) continue;
-      const file = getFileByPath(path);
-      const section = document.getElementById('file-section-' + path);
-      if (!file || !section || !section.open || file.lazy) continue;
-      mountDeferredBody(section, file);
-      remounted = true;
-    }
-    if (remounted) {
-      renderMermaidBlocks();
-      rebuildNavList();
-      applyHideResolved();
-    }
-
-    if (restoreReadingLineAnchor(lineAnchor)) return;
-    if (!sectionAnchor) return;
-    const section = document.getElementById(sectionAnchor.id);
-    if (!section) return;
-    const delta = section.getBoundingClientRect().top - sectionAnchor.top;
-    if (Math.abs(delta) < 1) return;
-    window.scrollBy({ top: delta, left: 0, behavior: 'instant' });
+  // The review list always renders through Pierre (git and files mode; the
+  // story pane hosts its own Pierre FileDiffs). If the bundle failed to load
+  // there is no second engine to fall back to — renderAllFiles shows an
+  // error instead.
+  function pierreViewActive() {
+    return !storyActive();
   }
 
-  function remountThroughIndex(sectionAnchor, lineAnchor) {
-    let through = -1;
-    if (sectionAnchor) {
-      const path = sectionAnchor.id.replace('file-section-', '');
-      through = Math.max(through, files.findIndex(function(f) { return f.path === path; }));
-    }
-    if (lineAnchor && lineAnchor.filePath) {
-      through = Math.max(through, files.findIndex(function(f) { return f.path === lineAnchor.filePath; }));
-    }
-    return through;
+  function pierreThreadKey(commentId) { return 'thread:' + commentId; }
+
+  // Hunks as Crit presents them: small gaps merged and gaps that hold a
+  // comment pulled in, so comment anchors stay visible. Same model the story
+  // view and outdated-comment logic use.
+  function pierrePreparedHunks(file) {
+    autoExpandSmallGaps(file);
+    expandHunksForComments(file);
+    return file.diffHunks || [];
   }
 
-  function mountedFilePaths() {
-    const paths = [];
-    const sections = document.querySelectorAll('#filesContainer .file-section[id]');
-    for (let i = 0; i < sections.length; i++) {
-      const body = sections[i].querySelector(':scope > .file-body');
-      if (body && body.getAttribute('data-body-deferred') !== '1') {
-        paths.push(sections[i].id.replace('file-section-', ''));
+  function renderedDiffLineKeys(hunks) {
+    const keys = new Set();
+    for (let i = 0; i < hunks.length; i++) {
+      const lines = hunks[i].Lines || [];
+      for (let j = 0; j < lines.length; j++) {
+        const line = lines[j];
+        if (line.Type !== 'add' && line.OldNum) keys.add(line.OldNum + ':old');
+        if (line.Type !== 'del' && line.NewNum) keys.add(line.NewNum + ':');
       }
     }
-    return paths;
+    return keys;
   }
 
-  // The first file section still touching the viewport, plus where its top sits
-  // relative to it — fallback when no mid-viewport line is available.
-  function topVisibleSectionAnchor() {
-    const sections = document.querySelectorAll('#filesContainer .file-section[id]');
-    for (let i = 0; i < sections.length; i++) {
-      const rect = sections[i].getBoundingClientRect();
-      if (rect.bottom > 0) return { id: sections[i].id, top: rect.top };
-    }
+  function pierreIsDocumentView(file) {
+    return file.fileType === 'markdown' && (file.viewMode === 'document' || file.viewMode === 'rendered-diff');
+  }
+
+  // A file with nothing to render gets Crit's placeholder text instead of an
+  // empty diff (same messages as the classic body).
+  function pierrePlaceholderText(file) {
+    if (file.lazy) return null;
+    if (file.orphaned) return 'This file is no longer part of the review.';
+    const noHunks = !file.diffHunks || file.diffHunks.length === 0;
+    if (file.viewMode === 'document' || file.viewMode === 'rendered-diff' || !noHunks) return null;
+    if (file.status === 'deleted') return 'This file was deleted.';
+    if (file.status === 'renamed') return 'File renamed without changes.';
     return null;
   }
 
-  // The line/block closest to the vertical center of the viewport — preferred
-  // restore target so split↔unified doesn't slide the hunk the reader was on.
-  // Prefer the new/right side when both halves of a split row sit at the same
-  // Y: unified tags context/add lines by NewNum with an empty side, so an
-  // old-side capture often has nothing to restore to after the switch.
-  function readingLineAnchor() {
-    const midY = (window.innerHeight || 0) / 2;
-    const nodes = document.querySelectorAll(
-      '#filesContainer .diff-line[data-diff-line-num], ' +
-      '#filesContainer .diff-split-side[data-diff-line-num], ' +
-      '#filesContainer .line-block[data-start-line]'
-    );
-    let best = null;
-    let bestDist = Infinity;
-    for (let i = 0; i < nodes.length; i++) {
-      const el = nodes[i];
-      const rect = el.getBoundingClientRect();
-      if (rect.bottom <= 0 || rect.top >= (window.innerHeight || 0)) continue;
-      const dist = Math.abs((rect.top + rect.bottom) / 2 - midY);
-      const isBlock = el.classList.contains('line-block');
-      const side = el.dataset.diffSide || '';
-      const preferNew = !isBlock && side === '';
-      const bestPreferNew = best && best.kind === 'diff' && best.side === '';
-      if (dist > bestDist + 0.5) continue;
-      if (Math.abs(dist - bestDist) <= 0.5 && best && !(preferNew && !bestPreferNew)) continue;
-      bestDist = dist;
-      best = {
-        kind: isBlock ? 'block' : 'diff',
-        filePath: el.dataset.diffFilePath || el.dataset.filePath || '',
-        lineNum: parseInt(isBlock ? el.dataset.startLine : el.dataset.diffLineNum, 10),
-        side: side,
-        top: rect.top,
-      };
-    }
-    return best && best.filePath && best.lineNum > 0 ? best : null;
+  // Files-mode code file: the whole file as a Pierre file item.
+  function pierreIsFileView(file) {
+    return file.fileType === 'code' && file.viewMode === 'document' && !file.orphaned;
   }
 
-  function restoreReadingLineAnchor(anchor) {
-    if (!anchor) return false;
-    let el = null;
-    if (anchor.kind === 'block') {
-      const blocks = document.querySelectorAll(
-        '#filesContainer .line-block[data-file-path="' + CSS.escape(anchor.filePath) + '"]'
-      );
-      for (let i = 0; i < blocks.length; i++) {
-        const start = parseInt(blocks[i].dataset.startLine, 10);
-        const end = parseInt(blocks[i].dataset.endLine, 10);
-        if (anchor.lineNum >= start && anchor.lineNum <= end) { el = blocks[i]; break; }
+  function pierreLineCount(file) {
+    const content = file.content || '';
+    if (!content) return 0;
+    return content.split('\n').length - (content.endsWith('\n') ? 1 : 0);
+  }
+
+  function pierreAnnotationsFor(file) {
+    const A = window.crit.pierreAdapter;
+    const out = [];
+    const hideResolved = isHideResolved();
+    if (pierrePlaceholderText(file)) {
+      // No lines to anchor to: file-level threads, every line comment as
+      // outdated, then the placeholder.
+      const lineComments = (file.comments || []).filter(function(c) {
+        return c.scope !== 'file' && !(hideResolved && c.resolved);
+      });
+      for (let i = 0; i < (file.comments || []).length; i++) {
+        const c = file.comments[i];
+        if (c.scope === 'file' && !(hideResolved && c.resolved)) out.push(A.annotationForComment(c));
       }
-    } else {
-      const base =
-        '#filesContainer [data-diff-file-path="' + CSS.escape(anchor.filePath) + '"]' +
-        '[data-diff-line-num="' + anchor.lineNum + '"]';
-      el = document.querySelector(base + '[data-diff-side="' + CSS.escape(anchor.side) + '"]') ||
-        document.querySelector(base);
+      if (lineComments.length) out.push({ side: 'additions', lineNumber: 0, metadata: { kind: 'outdated', id: file.path } });
+      out.push({ side: 'additions', lineNumber: 0, metadata: { kind: 'placeholder', id: file.path } });
+      return out;
     }
+    if (pierreIsDocumentView(file)) {
+      // Line comments and forms live inside the rendered document; only
+      // file-level threads and the file form sit above it.
+      for (let i = 0; i < (file.comments || []).length; i++) {
+        const c = file.comments[i];
+        if (c.scope === 'file' && !(hideResolved && c.resolved)) out.push(A.annotationForComment(c));
+      }
+      const fileForm = getFileComposeForm(file.path);
+      if (fileForm && !fileForm.editingId) out.push(A.annotationForForm(fileForm));
+      out.push({ side: 'additions', lineNumber: 0, metadata: { kind: 'document', id: file.path } });
+      return out;
+    }
+    if (pierreIsFileView(file)) {
+      const lineCount = pierreLineCount(file);
+      let beyondEnd = false;
+      for (let i = 0; i < (file.comments || []).length; i++) {
+        const c = file.comments[i];
+        if (hideResolved && c.resolved) continue;
+        if (c.scope !== 'file' && c.end_line > lineCount) { beyondEnd = true; continue; }
+        out.push(A.annotationForComment(c));
+      }
+      if (beyondEnd) out.push({ side: 'additions', lineNumber: 0, metadata: { kind: 'outdated', id: file.path } });
+      const fileForms = getFormsForFile(file.path);
+      for (let i = 0; i < fileForms.length; i++) {
+        if (!fileForms[i].editingId) out.push(A.annotationForForm(fileForms[i]));
+      }
+      return out;
+    }
+    const lineKeys = renderedDiffLineKeys(pierrePreparedHunks(file));
+    // File-level threads and the outdated notice sit together, on the old
+    // side (left of a split diff) unless the file has none.
+    const fileSide = A.fileLevelSide(file.status);
+    let outdated = false;
+    for (let i = 0; i < (file.comments || []).length; i++) {
+      const c = file.comments[i];
+      if (hideResolved && c.resolved) continue;
+      if (c.scope !== 'file' && !lineKeys.has(c.end_line + ':' + (c.side === 'old' ? 'old' : ''))) {
+        outdated = true;
+        continue;
+      }
+      out.push(A.annotationForComment(c, fileSide));
+    }
+    if (outdated) {
+      out.push({ side: fileSide, lineNumber: 0, metadata: { kind: 'outdated', id: file.path } });
+    }
+    const forms = getFormsForFile(file.path);
+    for (let i = 0; i < forms.length; i++) {
+      if (!forms[i].editingId) out.push(A.annotationForForm(forms[i], fileSide));
+    }
+    return out;
+  }
+
+  // Markdown Document view: Crit's rendered document (line blocks, inline
+  // comments, gutter drag, mermaid) as the file-level annotation of an empty
+  // Pierre file item. Pierre owns the header, collapse and virtualization.
+  // The wrapper keeps the classic section shape so document helpers (TOC,
+  // visual selection, comment focus) find it by id.
+  function buildPierreLoading() {
+    const el = document.createElement('div');
+    el.className = 'diff-deleted-placeholder pierre-loading';
+    el.textContent = 'Loading diff\u2026';
+    return el;
+  }
+
+  function buildPierrePlaceholder(filePath) {
+    const file = getFileByPath(filePath);
+    const text = file && pierrePlaceholderText(file);
+    if (!text) return null;
+    const el = document.createElement('div');
+    el.className = 'diff-deleted-placeholder' + (file.orphaned ? ' orphaned-placeholder' : '') +
+      (file.status === 'renamed' ? ' rename-placeholder' : '');
+    el.textContent = text;
+    return el;
+  }
+
+  function buildPierreDocument(filePath) {
+    const file = getFileByPath(filePath);
+    if (!file || file.lazy) return null;
+    const section = document.createElement('div');
+    section.className = 'file-section pierre-document';
+    section.id = 'file-section-' + filePath;
+    section.open = true;
+    const body = document.createElement('div');
+    body.className = 'file-body';
+    section.appendChild(body);
+    populateDocumentBody(body, file);
+    highlightQuotesInSection(section, file);
+    return section;
+  }
+
+  // Re-render a mounted document's contents in place. Swapping the
+  // annotation element instead makes Pierre drop it before measuring the new
+  // one; the item collapses for a frame and the list scroll clamps to the top.
+  // A document scrolled out of the list is only marked stale; it re-renders
+  // when it mounts again (onPierrePostRender), so a full render never pays
+  // for off-screen plans.
+  const pierreStaleDocuments = new Set();
+  function refreshPierreDocument(filePath) {
+    const section = pierreView && pierreView.annotationElement('document:' + filePath);
+    if (!section) return;
+    if (!section.isConnected) { pierreStaleDocuments.add(filePath); return; }
+    pierreStaleDocuments.delete(filePath);
+    const file = getFileByPath(filePath);
+    if (!file || file.lazy || !pierreIsDocumentView(file)) return;
+    saveOpenFormContent(filePath);
+    const body = section.querySelector(':scope > .file-body');
+    populateDocumentBody(body, file);
+    highlightQuotesInSection(section, file);
+    if (section.isConnected) renderMermaidBlocks();
+  }
+
+  function buildPierreThread(filePath, commentId) {
+    const file = getFileByPath(filePath);
+    if (!file) return null;
+    const comment = file.comments.find(function(c) { return c.id === commentId; });
+    if (!comment) return null;
+    const el = comment.resolved ? createResolvedElement(comment, filePath) : createCommentElement(comment, filePath);
+    if (el) el.classList.add('pierre-annotation');
+    if (el && comment.scope === 'file') el.classList.add('pierre-file-level');
+    if (el && comment.scope !== 'file') el.classList.add(comment.side === 'old' ? 'diff-comment-left' : 'diff-comment-right');
+    return el;
+  }
+
+  // Is a line comment anchored to a line the current view renders?
+  // Predicate: is a comment anchored to a line this file's view renders?
+  // Built once per file so callers looping over comments do the work once.
+  function pierreAnchorTest(file) {
+    if (pierrePlaceholderText(file)) return function(c) { return c.scope === 'file'; };
+    if (pierreIsFileView(file)) {
+      const count = pierreLineCount(file);
+      return function(c) { return c.scope === 'file' || c.end_line <= count; };
+    }
+    const keys = renderedDiffLineKeys(pierrePreparedHunks(file));
+    return function(c) { return c.scope === 'file' || keys.has(c.end_line + ':' + (c.side === 'old' ? 'old' : '')); };
+  }
+
+  function buildPierreOutdated(filePath) {
+    const file = getFileByPath(filePath);
+    if (!file) return null;
+    const section = document.createElement('div');
+    section.className = 'outdated-diff-comments';
+    const anchored = pierreAnchorTest(file);
+    for (let i = 0; i < file.comments.length; i++) {
+      const c = file.comments[i];
+      if (anchored(c)) continue;
+      if (isHideResolved() && c.resolved) continue;
+      const el = c.resolved ? createResolvedElement(c, filePath) : createCommentElement(c, filePath);
+      el.classList.add('outdated-comment');
+      const headerLeft = el.querySelector('.comment-header-left');
+      if (headerLeft) {
+        const badge = document.createElement('span');
+        badge.className = 'outdated-badge';
+        badge.textContent = 'Outdated';
+        headerLeft.appendChild(badge);
+      }
+      section.appendChild(el);
+    }
+    return section;
+  }
+
+  function buildPierreForm(_filePath, key) {
+    const form = activeForms.find(function(f) { return f.formKey === key; });
+    if (!form) return null;
+    const el = form.scope === 'file' ? createFileCommentForm(form) : createCommentForm(form);
+    el.classList.add('pierre-annotation');
+    if (form.scope === 'file') el.classList.add('pierre-file-level');
+    if (form.scope !== 'file') el.classList.add(form.side === 'old' ? 'diff-comment-left' : 'diff-comment-right');
+    return el;
+  }
+
+  function buildPierreFileHeader(filePath) {
+    const file = getFileByPath(filePath);
+    if (!file) return null;
+    const header = document.createElement('div');
+    header.className = 'file-header crit-review-file-header pierre-file-header' + (file.collapsed ? ' collapsed' : '');
+    header.dataset.filePath = filePath;
+    populateFileHeader(file, header);
+    // The chevron is the keyboard control; the rest of the header is a
+    // mouse shortcut for it. Pierre rebuilds the header (more than once) on
+    // collapse, so keep focus on the current chevron while it settles.
+    const chevron = header.querySelector('.file-header-chevron');
+    chevron.setAttribute('aria-expanded', String(!file.collapsed));
+    function toggle() {
+      const refocus = document.activeElement === chevron;
+      pierreView.setCollapsed(file, !file.collapsed);
+      header.classList.toggle('collapsed', !!file.collapsed);
+      chevron.setAttribute('aria-expanded', String(!file.collapsed));
+      if (refocus) keepChevronFocus(filePath);
+    }
+    chevron.addEventListener('click', function(e) {
+      e.stopPropagation();
+      toggle();
+    });
+    header.addEventListener('click', function(e) {
+      if (e.target.closest('button, a, input, label, .file-header-toggle, .change-nav')) return;
+      toggle();
+    });
+    return header;
+  }
+
+  // Refocus the file's chevron for ~20 frames whenever a header rebuild
+  // drops focus to the body. A pointerdown means the user moved on, so stop.
+  function keepChevronFocus(filePath) {
+    let frames = 0;
+    let stopped = false;
+    function stop() { stopped = true; }
+    document.addEventListener('pointerdown', stop, { capture: true, once: true });
+    (function poll() {
+      if (stopped) return;
+      const current = document.querySelector('#filesContainer .pierre-file-header[data-file-path="' + CSS.escape(filePath) + '"] .file-header-chevron');
+      const active = document.activeElement;
+      if (current && active !== current && (!active || active === document.body)) current.focus();
+      if (++frames < 20) requestAnimationFrame(poll);
+      else document.removeEventListener('pointerdown', stop, { capture: true });
+    })();
+  }
+
+  // Load a lazy file's diff/content without touching the DOM; Pierre swaps
+  // the stub item in place once this resolves.
+  const pierreLoader = window.crit.pierreRuntime.createLoader({
+    getFile: getFileByPath,
+    load: function(file, signal) {
+      return loadSingleFile({
+        path: file.path, old_path: file.oldPath, status: file.status, file_type: file.fileType,
+        additions: file.additions, deletions: file.deletions, generated: file.generated,
+      }, currentFileDataScope(), signal);
+    },
+    changed: updateTreeCommentBadges,
+  });
+  const loadPierreFile = pierreLoader.load;
+
+  function pierreDisplayOptions() {
+    return Object.assign(window.crit.pierreAdapter.displayOptions(getSetting), {
+      theme: window.crit.themeBoost.themes(window.PierreDiffs,
+        window.crit.themePalette.pair(loadSettings(), window.crit.palettes),
+        getSetting('boostContrast', 'off') === 'on'),
+    });
+  }
+
+  function pierreListLayout() {
+    const styles = getComputedStyle(document.getElementById('filesContainer'));
+    return {
+      gap: 18,
+      paddingTop: parseFloat(styles.getPropertyValue('--crit-review-pad-top')) || 26,
+      paddingBottom: parseFloat(styles.getPropertyValue('--crit-review-pad-bottom')) || 80,
+    };
+  }
+
+  function ensurePierreWorkerPool() {
+    if (!pierreWorkerController) {
+      pierreWorkerController = window.crit.pierreRuntime.createWorkerController({
+        create: function() {
+          const display = pierreDisplayOptions();
+          return window.PierreDiffs.getOrCreateWorkerPoolSingleton({
+            poolOptions: {
+              workerFactory: function() { return new Worker('pierre/pierre-worker.js', { type: 'module' }); },
+              poolSize: Math.max(1, Math.min(4, (navigator.hardwareConcurrency || 4) - 1)),
+            },
+            highlighterOptions: {
+              theme: display.theme,
+              lineDiffType: display.lineDiffType,
+              preferredHighlighter: 'shiki-js',
+            },
+          });
+        },
+        onFailure: function(error) {
+          console.warn('Highlight workers unavailable; rendering without workers.', error);
+          window.crit.codeHighlight.configure({ pool: pierreWorkerPoolReady });
+          requestAnimationFrame(function() {
+            disposePierreView();
+            renderAllFiles();
+            if (storyActive()) renderStory();
+          });
+        },
+      });
+    }
+    return pierreWorkerController.get();
+  }
+
+  // The worker pool once the Pierre bundle has loaded (null if it failed).
+  // Calling ensurePierreWorkerPool() before then would find no
+  // window.PierreDiffs and turn workers off for the session.
+  function pierreWorkerPoolReady() {
+    return window.critPierreReady.then(function(P) { return P ? ensurePierreWorkerPool() : null; });
+  }
+
+  function ensurePierreView() {
+    if (pierreView) return pierreView;
+    const P = window.PierreDiffs;
+    const container = document.getElementById('filesContainer');
+    container.innerHTML = '';
+    const display = pierreDisplayOptions();
+    pierreView = window.crit.pierreView.createPierreView({
+      pierre: P,
+      root: container,
+      workerPool: ensurePierreWorkerPool(),
+      diffStyle: diffMode,
+      themeType: window.crit.pierreAdapter.themeTypeFor(getSetting('theme', 'system')),
+      ...display,
+      layout: pierreListLayout(),
+      // paddingBottom: the file border (style.css) adds 1px below an open
+      // file's body; Pierre's estimate must include it or scroll positions
+      // drift 1px per open file. The top border replaces the header's own.
+      itemMetrics: { paddingTop: 0, paddingBottom: 1 },
+      annotations: pierreAnnotationsFor,
+      prepareHunks: pierrePreparedHunks,
+      isDocumentView: function(file) { return pierreIsDocumentView(file) || !!pierrePlaceholderText(file); },
+      isFileView: pierreIsFileView,
+      loadFile: loadPierreFile,
+      buildHeader: buildPierreFileHeader,
+      buildAnnotation: function(kind, filePath, id) {
+        if (kind === 'form') return buildPierreForm(filePath, id);
+        if (kind === 'outdated') return buildPierreOutdated(filePath);
+        if (kind === 'document') return buildPierreDocument(filePath);
+        if (kind === 'placeholder') return buildPierrePlaceholder(filePath);
+        if (kind === 'loading') return buildPierreLoading();
+        return buildPierreThread(filePath, id);
+      },
+      buildListHeader: function() { return document.getElementById('reviewConversation'); },
+      onPostRender: onPierrePostRender,
+      unsafeCSS: PIERRE_UNSAFE_CSS,
+      onGutterUtilityClick: function(filePath, range) {
+        if (!filePath || !range) return;
+        openForm({ filePath: filePath, afterBlockIndex: null, startLine: range.startLine, endLine: range.endLine, side: range.side });
+      },
+      onLineNumberClick: function(props, filePath) { pierreTouchComment(props, filePath); },
+      onLineEnter: pierreLineEnter,
+    });
+    if (pierreUnsubscribeTree) pierreUnsubscribeTree();
+    let treeSyncQueued = false;
+    pierreUnsubscribeTree = pierreView.viewer.subscribeToScroll(function() {
+      if (treeSyncQueued) return;
+      treeSyncQueued = true;
+      requestAnimationFrame(function() { treeSyncQueued = false; syncTreeActiveFromPierre(); });
+    });
+    return pierreView;
+  }
+
+  // ----- Keyboard focus (model-driven; Pierre rows are virtualized) -----
+  let pierreFocus = null; // { path, line, side }
+  let pierreVisualAnchor = null; // same shape, set by Shift+V
+
+  // Keyboard rows for a file: diff rows, or the rendered document's blocks
+  // when a markdown file is in Document view (same stops as the classic view).
+  function pierreNavRows(file) {
+    if (pierreIsDocumentView(file)) {
+      return (file.lineBlocks || []).map(function(b, i) {
+        return { line: b.startLine, endLine: b.endLine, side: '', block: i };
+      });
+    }
+    if (pierreIsFileView(file)) {
+      const count = pierreLineCount(file);
+      const rows = new Array(count);
+      for (let n = 1; n <= count; n++) rows[n - 1] = { line: n, side: '' };
+      return rows;
+    }
+    return window.crit.pierreAdapter.navRowsForHunks(pierrePreparedHunks(file), diffMode);
+  }
+
+  // Blocks marked by a document visual range (Shift+V). Tracked so clearing
+  // them leaves drag and form selections (also .selected) alone.
+  let pierreDocVisualMarked = [];
+  function clearPierreDocVisual() {
+    pierreDocVisualMarked.forEach(function(b) { b.classList.remove('selected'); });
+    pierreDocVisualMarked = [];
+  }
+
+  function pierreDocBlockElement(path, blockIndex) {
+    return document.querySelector('#filesContainer .line-block.kb-nav[data-file-path="' + CSS.escape(path) +
+      '"][data-block-index="' + blockIndex + '"]');
+  }
+
+  // Document focus/visual range: the classic .focused/.selected classes on
+  // the rendered blocks. Returns false while the document is not mounted.
+  // `stay` re-marks without scrolling (after a rebuild).
+  function markPierreDocFocus(focus, anchor, stay) {
+    const el = pierreDocBlockElement(focus.path, focus.block);
     if (!el) return false;
-    const delta = el.getBoundingClientRect().top - anchor.top;
-    if (Math.abs(delta) >= 1) window.scrollBy({ top: delta, left: 0, behavior: 'instant' });
+    document.querySelectorAll('.kb-nav.focused').forEach(function(n) { n.classList.remove('focused'); });
+    el.classList.add('focused');
+    focusedElement = el;
+    clearPierreDocVisual();
+    if (anchor) {
+      const start = Math.min(anchor.line, focus.line);
+      const end = Math.max(anchor.endLine, focus.endLine);
+      el.closest('.pierre-document').querySelectorAll('.line-block.kb-nav').forEach(function(b) {
+        if (parseInt(b.dataset.startLine) >= start && parseInt(b.dataset.endLine) <= end) {
+          b.classList.add('selected');
+          pierreDocVisualMarked.push(b);
+        }
+      });
+    }
+    if (!stay) el.scrollIntoView({ block: 'nearest' });
     return true;
+  }
+
+  function showPierreFocus() {
+    if (!pierreView) return;
+    if (!pierreFocus) { pierreView.setSelectedLine(null); return; }
+    if (pierreFocus.block !== undefined) {
+      const focus = pierreFocus;
+      const anchor = pierreVisualAnchor && pierreVisualAnchor.path === focus.path ? pierreVisualAnchor : null;
+      pierreView.setSelectedLine(null);
+      keyboardFocusTarget = { filePath: focus.path, blockIndex: String(focus.block), startLine: String(focus.line), endLine: String(focus.endLine) };
+      focusedFilePath = focus.path;
+      focusedBlockIndex = focus.block;
+      if (!markPierreDocFocus(focus, anchor)) {
+        pierreView.scrollToFile(focus.path).then(function() {
+          whenMounted(function() { return pierreFocus !== focus || markPierreDocFocus(focus, anchor); });
+        });
+      }
+      updateTreeActive(focus.path);
+      return;
+    }
+    document.querySelectorAll('.kb-nav.focused').forEach(function(n) { n.classList.remove('focused'); });
+    keyboardFocusTarget = {
+      filePath: pierreFocus.path,
+      diffLineNum: String(pierreFocus.line),
+      diffSide: pierreFocus.side,
+    };
+    if (pierreVisualAnchor && pierreVisualAnchor.path === pierreFocus.path) {
+      const start = Math.min(pierreVisualAnchor.line, pierreFocus.line);
+      const end = Math.max(pierreVisualAnchor.line, pierreFocus.line);
+      const side = pierreVisualAnchor.side === 'old' ? 'deletions' : 'additions';
+      pierreView.viewer.setSelectedLines({ id: pierreFocus.path, range: { start: start, end: end, side: side, endSide: side } });
+    } else {
+      pierreView.setSelectedLine(pierreFocus.path, pierreFocus.line, pierreFocus.side);
+    }
+    pierreSelectionShown = true;
+    pierreView.scrollToLine(pierreFocus.path, pierreFocus.line, pierreFocus.side, 'nearest');
+    updateTreeActive(pierreFocus.path);
+  }
+
+  // j/k: next/previous diff row across files (collapsed files are skipped,
+  // lazy files load first). Visual mode stays within the anchor's file.
+  function navigatePierre(direction) {
+    const order = files.filter(function(f) { return !f.collapsed && !f.orphaned; });
+    if (order.length === 0) return;
+    const fileIdx = pierreFocus ? order.findIndex(function(f) { return f.path === pierreFocus.path; }) : -1;
+    function step(file, rows, fromIdx) {
+      const nextIdx = fromIdx + direction;
+      if (nextIdx >= 0 && nextIdx < rows.length) {
+        pierreFocus = Object.assign({ path: file.path }, rows[nextIdx]);
+        showPierreFocus();
+        return;
+      }
+      if (pierreVisualAnchor) return; // visual selection stays in one file
+      const nextFileIdx = order.indexOf(file) + direction;
+      if (nextFileIdx < 0 || nextFileIdx >= order.length) return;
+      enter(order[nextFileIdx]);
+    }
+    function enter(file) {
+      pierreView.ensureLoaded(file.path).then(function() {
+        const loaded = getFileByPath(file.path);
+        const rows = pierreNavRows(loaded);
+        if (rows.length === 0) { step(loaded, rows, direction > 0 ? -1 : 0); return; }
+        step(loaded, rows, direction > 0 ? -1 : rows.length);
+      });
+    }
+    if (fileIdx < 0) {
+      enter(order[direction > 0 ? 0 : order.length - 1]);
+      return;
+    }
+    const file = order[fileIdx];
+    const rows = pierreNavRows(file);
+    const cur = rows.findIndex(function(r) { return r.line === pierreFocus.line && r.side === pierreFocus.side; });
+    step(file, rows, cur < 0 ? (direction > 0 ? -1 : rows.length) : cur);
+  }
+
+  // After a Pierre scroll the target renders on a later frame: poll `find`
+  // once per frame (up to ~1s) and hand its truthy result to `found`
+  // (optional: `find` may do the work itself).
+  function whenMounted(find, found) {
+    let frames = 0;
+    (function poll() {
+      const hit = find();
+      if (hit) { if (found) found(hit); return; }
+      if (++frames < 60) requestAnimationFrame(poll);
+    })();
+  }
+
+  // Pierre can resolve scrollToFile as soon as a virtualized target is
+  // mounted, while its smooth scroll is still moving the list. A document
+  // comment's inner alignment must wait for that outer scroll to settle or
+  // the pending file scroll can pull the comment back offscreen.
+  // `isCurrent` (optional) stops the poll once a newer jump has started.
+  function whenListScrollSettled(root, done, isCurrent) {
+    const startedAt = performance.now();
+    let previous = root.scrollTop;
+    let lastMovementAt = startedAt;
+    (function poll() {
+      if (isCurrent && !isCurrent()) return;
+      const now = performance.now();
+      const current = root.scrollTop;
+      if (current !== previous) lastMovementAt = now;
+      previous = current;
+      // Wait out the deferred start of a smooth scroll too. A few quiet
+      // animation frames can occur before the browser begins moving it.
+      if ((now - startedAt >= 250 && now - lastMovementAt >= 120) || now - startedAt >= 4000) {
+        done();
+        return;
+      }
+      requestAnimationFrame(poll);
+    })();
+  }
+
+  // Scroll inside Pierre's list without asking the browser to find every
+  // ancestor scroll container. The comments panel and other fixed chrome can
+  // otherwise make native scrollIntoView move the document instead of the
+  // virtualized review list.
+  function scrollPierreElementIntoView(el) {
+    const root = document.getElementById('filesContainer');
+    if (!root || !el) return;
+    let frames = 0;
+    (function align() {
+      const rootRect = root.getBoundingClientRect();
+      const elRect = el.getBoundingClientRect();
+      const offset = elRect.top - rootRect.top - (root.clientHeight - elRect.height) / 2;
+      if (Math.abs(offset) < 2 || frames++ >= 12) return;
+      // Make each layout correction immediate instead of starting overlapping
+      // browser scroll animations during the bounded alignment loop.
+      root.scrollTo({ top: root.scrollTop + offset, behavior: 'instant' });
+      requestAnimationFrame(align);
+    })();
+  }
+
+  // Jump to a comment: load/expand its file, let Pierre scroll the anchor
+  // line into place, then hand the mounted card to `done` (flash/highlight).
+  // Outdated and file-level comments anchor at the file top.
+  // Each jump takes a sequence number; a jump that a newer one has replaced
+  // (rapid next-comment navigation) skips its alignment and `done`.
+  let pierreJumpSeq = 0;
+  function pierreJumpToComment(commentId, filePath, done) {
+    if (!pierreView) return;
+    const seq = ++pierreJumpSeq;
+    const isCurrent = function() { return seq === pierreJumpSeq; };
+    const card = function() {
+      return document.querySelector('#filesContainer .comment-card[data-comment-id="' + CSS.escape(commentId) + '"]');
+    };
+    pierreView.ensureLoaded(filePath).then(function() {
+      if (!isCurrent()) return;
+      const file = getFileByPath(filePath);
+      if (!file) return;
+      if (file.collapsed) pierreView.setCollapsed(file, false);
+      const comment = (file.comments || []).find(function(c) { return c.id === commentId; });
+      const inDocument = pierreIsDocumentView(file) && comment && comment.scope !== 'file';
+      const anchored = comment && comment.scope !== 'file' && !inDocument && pierreAnchorTest(file)(comment);
+      ignoreTreeObserverUntil = Date.now() + 400;
+      updateTreeActive(filePath);
+      const scrolled = anchored
+        ? pierreView.scrollToLine(filePath, comment.end_line, comment.side, 'center')
+        : pierreView.scrollToFile(filePath);
+      scrolled.then(function() {
+        whenMounted(card, function(el) {
+          if (!isCurrent()) return;
+          // Diff jumps don't wait for the list to settle. The view's scrollTo
+          // passes no smooth behavior, so the list is already in place, and
+          // Pierre itself places an anchored line. Waiting would add 250ms+
+          // to every next-comment step. Only document comments need the
+          // inner alignment below, after the outer scroll stops.
+          if (!inDocument) { done(el); return; }
+          whenListScrollSettled(document.getElementById('filesContainer'), function() {
+            whenMounted(card, function(mountedCard) {
+              if (!isCurrent()) return;
+              scrollPierreElementIntoView(mountedCard);
+              done(mountedCard);
+            });
+          }, isCurrent);
+        });
+      });
+    });
+  }
+
+  // Story FileDiffs by container. Each one subscribes to the worker pool's
+  // theme changes until cleanUp(), so story re-renders clean up the diffs
+  // inside the DOM they are about to drop.
+  const storyFileDiffs = new Map();
+  function cleanUpStoryDiffs(root) {
+    storyFileDiffs.forEach(function(diff, container) {
+      if (root && !root.contains(container)) return;
+      diff.cleanUp();
+      storyFileDiffs.delete(container);
+    });
+  }
+
+  // Inline (non-virtualized) Pierre FileDiff for a story chapter group
+  // (filtered hunks; #storyPane scrolls). The group keeps Crit's header and
+  // re-renders as a whole on comment changes, so no element cache is needed.
+  function renderPierreInlineDiff(clone) {
+    const P = window.PierreDiffs;
+    const container = document.createElement('div');
+    container.className = 'pierre-story-diff';
+    const annotations = pierreAnnotationsFor(clone).filter(function(a) { return a.lineNumber !== 0; });
+    const A = window.crit.pierreAdapter;
+    const diff = new P.FileDiff(Object.assign(A.baseOptions(A.themeTypeFor(getSetting('theme', 'system')), diffMode), pierreDisplayOptions(), {
+      disableFileHeader: true,
+      unsafeCSS: PIERRE_UNSAFE_CSS,
+      onLineNumberClick: function(props) { pierreTouchComment(props, clone.path); },
+      onLineEnter: pierreLineEnter,
+      onPostRender: function(node, _instance, phase) { onPierrePostRender(clone.path, node, phase); },
+      renderAnnotation: function(annotation) {
+        const m = annotation.metadata;
+        if (m.kind === 'form') return buildPierreForm(clone.path, m.id);
+        return buildPierreThread(clone.path, m.id);
+      },
+      onGutterUtilityClick: function(range) {
+        const r = A.formRangeFromSelection(range);
+        if (r) openForm({ filePath: clone.path, afterBlockIndex: null, startLine: r.startLine, endLine: r.endLine, side: r.side });
+      },
+    }), ensurePierreWorkerPool());
+    diff.render({
+      fileDiff: A.buildFileDiff(P, clone, clone.diffHunks, 'story:' + clone.path + ':' + (clone.fileHash || '') + ':' + clone.diffHunks.map(function(h) { return h.OldStart; }).join(','), clone.allDiffHunks),
+      lineAnnotations: annotations,
+      containerWrapper: container,
+    });
+    storyFileDiffs.set(container, diff);
+    return container;
+  }
+
+  // ----- Quote highlights inside Pierre (CSS Custom Highlight API) -----
+  // Comments created from a text selection carry `quote` (+ quote_offset).
+  // Pierre owns the code DOM (shadow roots, virtualized), so instead of
+  // wrapping text in <mark> we register Ranges with CSS.highlights; the
+  // ::highlight(crit-quote) rule is injected into Pierre via unsafeCSS.
+  const PIERRE_UNSAFE_CSS = window.crit.pierreDOM.unsafeCSS;
+  const pierreDecorations = window.crit.pierreDOM.createDecorations();
+
+  function pierreQuotedComments(file) {
+    if (!file) return [];
+    const quoted = (file.comments || []).filter(function(c) { return c.quote && !c.resolved && c.scope !== 'file'; })
+      .map(function(c) { return { start: c.start_line, end: c.end_line, side: c.side || '', quote: c.quote, offset: c.quote_offset }; })
+      .concat(getFormsForFile(file.path).filter(function(f) { return f.quote && !f.editingId; })
+        .map(function(f) { return { start: f.startLine, end: f.endLine, side: f.side || '', quote: f.quote, offset: f.quoteOffset }; }));
+    return quoted;
+  }
+
+  // Line tints, like the classic views: lines a comment covers, and the range
+  // of each open form (form-selected, which wins). Pierre has no per-line
+  // decoration option, so this is CSS in its shadow roots keyed on the host's
+  // data-crit-path. Resolved comments drop out while hide-resolved is on.
+  // Selectors are cached per file (only the current layout's are emitted),
+  // so a refresh re-derives only files whose ranges or hunks changed.
+  const pierreRangeCache = new Map(); // path → { key, commented, forming }
+  function pierreCommentRangeCSS() {
+    const hideResolved = isHideResolved();
+    const unified = diffMode === 'unified';
+    const commented = [];
+    const forming = [];
+    for (let i = 0; i < files.length; i++) {
+      const f = files[i];
+      const commentRanges = (f.comments || []).filter(function(c) {
+        return c.scope !== 'file' && !(hideResolved && c.resolved);
+      }).map(function(c) { return { start: c.start_line, end: c.end_line, old: c.side === 'old' }; });
+      const formRanges = getFormsForFile(f.path).filter(function(form) {
+        return form.scope !== 'file' && form.startLine && (form.afterBlockIndex === null || form.afterBlockIndex === undefined);
+      }).map(function(form) { return { start: form.startLine, end: form.endLine, old: form.side === 'old' }; });
+      if (!commentRanges.length && !formRanges.length) continue;
+      const key = (unified ? 'u' : 's') + JSON.stringify([commentRanges, formRanges]) +
+        (f.fileHash || '') + ':' + (f.diffHunks || []).length + ':' + f.viewMode;
+      let hit = pierreRangeCache.get(f.path);
+      if (!hit || hit.key !== key) {
+        hit = { key: key, commented: window.crit.pierreDOM.pierreLineSelectors(f, commentRanges, unified, pierreIsFileView(f), pierrePreparedHunks(f)), forming: window.crit.pierreDOM.pierreLineSelectors(f, formRanges, unified, pierreIsFileView(f), pierrePreparedHunks(f)) };
+        pierreRangeCache.set(f.path, hit);
+      }
+      commented.push.apply(commented, hit.commented);
+      forming.push.apply(forming, hit.forming);
+    }
+    let css = '';
+    if (commented.length) css += Array.from(new Set(commented)).join(',\n') + ' { background-color: var(--crit-comment-range-bg); }';
+    if (forming.length) css += Array.from(new Set(forming)).join(',\n') + ' { background-color: var(--crit-brand-subtle); }';
+    return css;
+  }
+
+  // The line tints live in one constructable stylesheet adopted by every
+  // Pierre shadow root (onPierrePostRender). Updating it restyles in place;
+  // changing Pierre's unsafeCSS option instead re-renders every item, and a
+  // tall rendered document loses its measured height mid-render (the list
+  // jumps).
+
+  function syncPierreCommentRanges() {
+    pierreDecorations.setRangeCSS(pierreCommentRangeCSS());
+  }
+  function onPierrePostRender(filePath, node, phase) {
+    const host = window.crit.pierreDOM.hostFor(node);
+    if (!host) return;
+    if (phase === 'unmount') { pierreDecorations.unmount(host); return; }
+    host.toggleAttribute('data-crit-file-view', session.mode === 'files' && pierreIsFileView(getFileByPath(filePath)));
+    pierreDecorations.mount(host, filePath, pierreQuotedComments(getFileByPath(filePath)));
+    if (host.querySelector('.pierre-document')) {
+      if (pierreStaleDocuments.has(filePath)) refreshPierreDocument(filePath);
+      if (host.querySelector('.pierre-document code.language-mermaid')) renderMermaidBlocks();
+    }
+  }
+
+  // Public Pierre callbacks handle touch commenting and hover focus.
+  function pierreTouchComment(props, filePath) {
+    if (!props.event || props.event.pointerType !== 'touch' || !filePath) return;
+    props.event.preventDefault();
+    openForm({ filePath: filePath, afterBlockIndex: null, startLine: props.lineNumber, endLine: props.lineNumber,
+      side: props.annotationSide === 'deletions' ? 'old' : undefined });
+  }
+
+  function pierreLineEnter(props) {
+    if (props.event.pointerType === 'mouse' && !pierreVisualAnchor) hidePierreSelection();
+  }
+
+  // A form opened from a sticky file header (or the keyboard) may belong to
+  // a part of the file that is scrolled away — e.g. the file-level form sits
+  // at the top of a long file. Bring it into view, then focus it once Pierre
+  // has mounted the annotation. Line forms use 'nearest', so a gutter click
+  // on a visible line does not move the page.
+  function pierreRevealForm(form) {
+    if (!pierreView || !pierreViewActive() || !form) return;
+    const textarea = function() {
+      return document.querySelector('#filesContainer .comment-form[data-form-key="' + CSS.escape(form.formKey) + '"] textarea');
+    };
+    const root = document.getElementById('filesContainer').getBoundingClientRect();
+    const current = textarea();
+    const r = current && current.getBoundingClientRect();
+    if (r && r.height > 0 && r.top >= root.top && r.bottom <= root.bottom) {
+      current.focus({ preventScroll: true });
+      return; // already visible — don't move the page
+    }
+    if (r && r.height > 0) {
+      // Mounted but partly off screen: move just enough to show it.
+      current.scrollIntoView({ block: 'nearest' });
+      current.focus({ preventScroll: true });
+      return;
+    }
+    // Not mounted yet: have Pierre bring its line (or file) into the list.
+    // Forms in a rendered document have no Pierre line to target.
+    const file = getFileByPath(form.filePath);
+    const byFile = form.scope === 'file' || (file && pierreIsDocumentView(file));
+    const scrolled = byFile
+      ? pierreView.scrollToFile(form.filePath)
+      : pierreView.scrollToLine(form.filePath, form.endLine, form.side, 'nearest');
+    scrolled.then(function() {
+      whenMounted(function() {
+        const ta = textarea();
+        return ta && ta.getBoundingClientRect().height > 0 ? ta : null;
+      }, function(ta) {
+        if (byFile) ta.scrollIntoView({ block: 'nearest' });
+        ta.focus({ preventScroll: true });
+      });
+    });
+  }
+
+  function clearPierreFocus() {
+    pierreFocus = null;
+    pierreVisualAnchor = null;
+    hidePierreSelection();
+    clearPierreDocVisual();
+    document.querySelectorAll('#filesContainer .kb-nav.focused').forEach(function(el) { el.classList.remove('focused'); });
+  }
+
+  // Keyboard focus in diffs is shown with Pierre's line selection. Pierre
+  // also anchors its hover "+" to a selected line, so the selection is
+  // dropped as soon as the mouse is over code; the focus model (pierreFocus)
+  // stays and j/k continue from it.
+  let pierreSelectionShown = false;
+  function hidePierreSelection() {
+    if (pierreView && pierreSelectionShown) pierreView.setSelectedLine(null);
+    pierreSelectionShown = false;
+  }
+
+  function syncTreeActiveFromPierre() {
+    if (Date.now() < ignoreTreeObserverUntil) return;
+    const paths = pierreView ? pierreView.renderedPaths() : [];
+    const viewer = pierreView && pierreView.viewer;
+    if (!viewer || paths.length === 0) return;
+    const top = viewer.getScrollTop();
+    // Above the first file sits the review conversation (the list header).
+    const conversation = document.getElementById('reviewConversation');
+    let best = conversation && !conversation.hidden && top + 60 < viewer.getTopForItem(paths[0])
+      ? REVIEW_CONVERSATION_PATH : paths[0];
+    for (let i = 0; i < paths.length; i++) {
+      if (viewer.getTopForItem(paths[i]) <= top + 60) best = paths[i];
+    }
+    updateTreeActive(best);
+  }
+
+  function disposePierreView() {
+    pierreLoader.invalidate();
+    if (pierreUnsubscribeTree) { pierreUnsubscribeTree(); pierreUnsubscribeTree = null; }
+    // The review conversation is CodeView's list header while the view is
+    // up; put it back in front of the list before the view goes away.
+    const conversation = document.getElementById('reviewConversation');
+    const container = document.getElementById('filesContainer');
+    if (conversation && container && container.contains(conversation)) {
+      container.parentNode.insertBefore(conversation, container);
+    }
+    if (pierreView) { pierreView.destroy(); pierreView = null; }
+    document.body.classList.remove('pierre-review');
+  }
+
+  // Replace the file list with a status message (loading, empty scope). Tears
+  // down the Pierre view first; the next render builds a fresh one.
+  function showFilesMessage(text) {
+    disposePierreView();
+    const message = document.createElement('div');
+    message.className = 'loading';
+    message.style.cssText = 'padding: 40px; text-align: center; color: var(--crit-editor-fg-muted);';
+    message.textContent = text;
+    document.getElementById('filesContainer').replaceChildren(message);
+  }
+
+  function renderPierreFiles() {
+    if (!window.PierreDiffs) {
+      const container = document.getElementById('filesContainer');
+      container.innerHTML = '<div class="pierre-load-error" role="alert">The diff renderer failed to load. Reload the page; if this persists, rebuild crit (make build).</div>';
+      return;
+    }
+    document.body.classList.add('pierre-review');
+    renderReviewBrief();
+    renderReviewConversation();
+    const view = ensurePierreView();
+    view.setRenderOptions(Object.assign(pierreDisplayOptions(), { layout: pierreListLayout() }));
+    view.setDiffStyle(diffMode);
+    syncPierreCommentRanges();
+    view.setFiles(files);
+    files.forEach(function(f) { if (pierreIsDocumentView(f)) refreshPierreDocument(f.path); });
+    rebuildNavList();
+    applyHideResolved();
+  }
+
+  // Re-publish one file after a comment/form change. Thread cards are
+  // rebuilt (cheap, always current); open forms keep their cached element so
+  // focus, caret and typed text survive.
+  function refreshPierreFile(filePath) {
+    const file = getFileByPath(filePath);
+    if (!file || !pierreView) return;
+    const keys = [];
+    for (let i = 0; i < file.comments.length; i++) keys.push(pierreThreadKey(file.comments[i].id));
+    keys.push('outdated:' + filePath, 'placeholder:' + filePath);
+    pierreView.refreshFile(file, keys);
+    // The document keeps its element; its contents (line comments, forms,
+    // typed text via saveOpenFormContent) are rebuilt in place.
+    refreshPierreDocument(filePath);
+    syncPierreCommentRanges();
+    // Keep keyboard focus visible across the rebuild (and after a form on
+    // this file closes, where main left the commented line focused).
+    const focus = pierreFocus;
+    if (focus && focus.path === filePath) {
+      requestAnimationFrame(function() {
+        if (pierreFocus !== focus) return;
+        if (focus.block !== undefined) {
+          markPierreDocFocus(focus, pierreVisualAnchor && pierreVisualAnchor.path === filePath ? pierreVisualAnchor : null, true);
+        } else if (getFormsForFile(filePath).length === 0) {
+          pierreView.setSelectedLine(focus.path, focus.line, focus.side);
+          pierreSelectionShown = true;
+        }
+      });
+    }
   }
 
   // Hide-resolved: cards are CSS (`body.hide-resolved`). Line highlights are
   // baked in at render time via isHideResolved(), so toggle them in place on
   // currently-mounted bodies instead of wiping #filesContainer.
+  // Hide-resolved changes which threads show and which lines are tinted.
+  // The body class hides resolved cards (story included) and applyHideResolved
+  // re-syncs the tints; the review list also drops or restores the
+  // annotations themselves, in one batched render.
   function refreshHideResolvedView() {
     applyHideResolved();
-    const root = storyActive()
-      ? document.getElementById('storyPane')
-      : document.getElementById('filesContainer');
-    if (!root) return;
-    const sections = root.querySelectorAll('.file-section[id]');
-    for (let i = 0; i < sections.length; i++) {
-      const section = sections[i];
-      const path = section.dataset.storyFile ||
-        (section.id.indexOf('file-section-') === 0
-          ? section.id.slice('file-section-'.length)
-          : null);
-      if (!path) continue;
-      syncCommentHighlightsInSection(section, getFileByPath(path));
-    }
-  }
-
-  function syncCommentHighlightsInSection(section, file) {
-    if (!section || !file) return;
-    const body = section.querySelector(':scope > .file-body');
-    if (!body || body.getAttribute('data-body-deferred') === '1') return;
-
-    const lineBlocks = body.querySelectorAll('.line-block[data-start-line]');
-    if (lineBlocks.length > 0) {
-      const rangeSet = buildCommentIndices(file.comments || []).rangeSet;
-      for (let i = 0; i < lineBlocks.length; i++) {
-        const el = lineBlocks[i];
-        const start = parseInt(el.dataset.startLine, 10);
-        const end = parseInt(el.dataset.endLine, 10);
-        let inRange = false;
-        for (let ln = start; ln <= end; ln++) {
-          if (rangeSet.has(ln + ':')) { inRange = true; break; }
-        }
-        el.classList.toggle('has-comment', inRange);
-      }
-    }
-
-    const unified = body.querySelector('.diff-container.unified');
-    if (unified) {
-      const visualSet = buildUnifiedCommentVisualSet(file.diffHunks || [], file.comments || []);
-      const lines = unified.querySelectorAll('.diff-line[data-diff-visual-idx]');
-      for (let i = 0; i < lines.length; i++) {
-        const el = lines[i];
-        el.classList.toggle('has-comment', visualSet.has(parseInt(el.dataset.diffVisualIdx, 10)));
-      }
-    }
-
-    const split = body.querySelector('.diff-container.split');
-    if (split) {
-      const rangeSet = buildCommentIndices(file.comments || []).rangeSet;
-      const sides = split.querySelectorAll('.diff-split-side[data-diff-line-num]');
-      for (let i = 0; i < sides.length; i++) {
-        const el = sides[i];
-        const key = parseInt(el.dataset.diffLineNum, 10) + ':' + (el.dataset.diffSide || '');
-        el.classList.toggle('has-comment', rangeSet.has(key));
-      }
-    }
+    if (pierreView && pierreViewActive()) renderPierreFiles();
   }
 
   function rebuildNavList() {
@@ -1925,140 +2560,9 @@
     restoreKeyboardFocus();
   }
 
-  // Deferred / lazy file bodies are absent from .kb-nav and change-group
-  // queries. Keyboard nav (j/k, n/N) must mount the next file when it hits a
-  // section boundary so off-screen deferred content stays reachable.
-  function fileSectionNeedsMount(file) {
-    if (!file) return false;
-    const section = document.getElementById('file-section-' + file.path);
-    if (!section) return false;
-    if (file.lazy) return true;
-    const body = section.querySelector(':scope > .file-body');
-    return !!(body && body.getAttribute('data-body-deferred') === '1');
-  }
-
-  function fileLikelyHasChanges(file) {
-    if (!file) return false;
-    if (file.diffHunks && file.diffHunks.length > 0) return true;
-    // Lazy placeholders ship empty diffHunks until loadLazyFile; numstat
-    // additions/deletions are the only change signal available beforehand.
-    if (file.lazy && ((file.additions || 0) > 0 || (file.deletions || 0) > 0)) return true;
-    return false;
-  }
-
-  // Find the next deferred/lazy file between fromPath and towardPath.
-  // Optional predicate (e.g. fileLikelyHasChanges) skips mount candidates that
-  // would not qualify — so a deferred no-hunk file cannot block a later one.
-  function findDeferredFileForNav(fromPath, towardPath, direction, predicate) {
-    let fromIdx = -1;
-    let towardIdx = direction > 0 ? files.length : -1;
-    for (let i = 0; i < files.length; i++) {
-      if (files[i].path === fromPath) fromIdx = i;
-      if (towardPath && files[i].path === towardPath) towardIdx = i;
-    }
-    if (fromIdx < 0) return null;
-    if (direction > 0) {
-      for (let i = fromIdx + 1; i < towardIdx; i++) {
-        if (!fileSectionNeedsMount(files[i])) continue;
-        if (predicate && !predicate(files[i])) continue;
-        return files[i];
-      }
-    } else {
-      for (let i = fromIdx - 1; i > towardIdx; i--) {
-        if (!fileSectionNeedsMount(files[i])) continue;
-        if (predicate && !predicate(files[i])) continue;
-        return files[i];
-      }
-    }
-    return null;
-  }
-
-  function mountFileForNav(file, onReady) {
-    const section = document.getElementById('file-section-' + file.path);
-    if (!section) {
-      if (onReady) onReady(false);
-      return;
-    }
-    section.open = true;
-    if (file.lazy) {
-      loadLazyFile(section, file, function() { if (onReady) onReady(true); });
-      return;
-    }
-    ensureFileBodyMounted(section, file);
-    if (onReady) onReady(true);
-  }
-
-  function navElementFilePath(el) {
-    if (!el) return null;
-    return el.dataset.filePath || el.dataset.diffFilePath ||
-      (el.querySelector && (function() {
-        const side = el.querySelector('.diff-split-side[data-diff-file-path]');
-        return side ? side.dataset.diffFilePath : null;
-      })());
-  }
-
-  function navigateBlock(direction, _mountedPath) {
-    const allNav = navElements;
-    if (allNav.length === 0) {
-      const start = direction > 0 ? 0 : files.length - 1;
-      const step = direction > 0 ? 1 : -1;
-      for (let i = start; i >= 0 && i < files.length; i += step) {
-        const section = document.getElementById('file-section-' + files[i].path);
-        if (!section || !section.open) continue;
-        if (fileSectionNeedsMount(files[i]) && files[i].path !== _mountedPath) {
-          mountFileForNav(files[i], function() { navigateBlock(direction, files[i].path); });
-          return;
-        }
-      }
-      return;
-    }
-
-    let curIdx = focusedElement ? allNav.indexOf(focusedElement) : -1;
-    if (curIdx === -1) {
-      const match = findNavElementForFocusTarget(getKeyboardFocusTarget());
-      if (match) curIdx = allNav.indexOf(match);
-    }
-
-    let nextIdx;
-    if (curIdx === -1) {
-      nextIdx = direction > 0 ? 0 : allNav.length - 1;
-    } else {
-      nextIdx = curIdx + direction;
-      const curPath = focusedFilePath || navElementFilePath(focusedElement) || navElementFilePath(allNav[curIdx]);
-      if (nextIdx < 0 || nextIdx >= allNav.length) {
-        const deferred = curPath ? findDeferredFileForNav(curPath, null, direction) : null;
-        if (deferred && deferred.path !== _mountedPath) {
-          mountFileForNav(deferred, function() { navigateBlock(direction, deferred.path); });
-          return;
-        }
-        return;
-      }
-      const nextPath = navElementFilePath(allNav[nextIdx]);
-      if (curPath && nextPath && curPath !== nextPath) {
-        const deferred = findDeferredFileForNav(curPath, nextPath, direction);
-        if (deferred && deferred.path !== _mountedPath) {
-          mountFileForNav(deferred, function() { navigateBlock(direction, deferred.path); });
-          return;
-        }
-      }
-    }
-
-    document.querySelectorAll('.kb-nav.focused').forEach(function(el) { el.classList.remove('focused'); });
-    focusedElement = allNav[nextIdx];
-    focusedElement.classList.add('focused');
-    focusedElement.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
-    if (focusedElement.dataset.filePath) {
-      focusedFilePath = focusedElement.dataset.filePath;
-      focusedBlockIndex = parseInt(focusedElement.dataset.blockIndex);
-    } else {
-      const navTarget = navFocusTargetFromElement(focusedElement);
-      if (navTarget) {
-        focusedFilePath = navTarget.filePath;
-        focusedBlockIndex = null;
-      }
-    }
-    rememberKeyboardFocusFromNav(focusedElement);
-    if (visualMode) extendVisualSelection();
+  // j/k. The review list is Pierre's; story chapters have their own keys.
+  function navigateBlock(direction) {
+    if (pierreView && pierreViewActive()) navigatePierre(direction);
   }
 
   function rememberKeyboardFocusTarget(target) {
@@ -2068,6 +2572,16 @@
 
   function rememberKeyboardFocusFromForm(formObj) {
     if (!formObj || !formObj.filePath || formObj.scope === 'file') return;
+    if (pierreViewActive()) {
+      // j/k continue from the commented line once the form closes.
+      const file = getFileByPath(formObj.filePath);
+      const bi = formObj.afterBlockIndex;
+      const block = file && bi !== null && bi !== undefined && file.lineBlocks ? file.lineBlocks[bi] : null;
+      pierreFocus = block
+        ? { path: formObj.filePath, line: block.startLine, endLine: block.endLine, side: '', block: bi }
+        : { path: formObj.filePath, line: formObj.endLine || formObj.startLine, side: formObj.side || '' };
+      pierreVisualAnchor = null;
+    }
     const target = { filePath: formObj.filePath };
     if (formObj.afterBlockIndex !== null && formObj.afterBlockIndex !== undefined) {
       target.blockIndex = String(formObj.afterBlockIndex);
@@ -2081,40 +2595,19 @@
     rememberKeyboardFocusTarget(target);
   }
 
+  // Focus target for a line-block nav element (Pierre diff rows are
+  // model-driven; see pierreFocus).
   function navFocusTargetFromElement(el) {
     if (!el) return null;
-    if (el.classList.contains('diff-split-row')) {
-      const rightSide = el.querySelector('.diff-split-side.right:not(.empty)[data-diff-line-num], .diff-split-side.addition[data-diff-line-num]');
-      const leftSide = el.querySelector('.diff-split-side.left[data-diff-line-num], .diff-split-side.deletion[data-diff-line-num]');
-      const sideEl = rightSide || leftSide;
-      if (!sideEl) return null;
-      const fp = sideEl.dataset.diffFilePath;
-      if (!fp) return null;
-      return {
-        filePath: fp,
-        diffLineNum: sideEl.dataset.diffLineNum,
-        diffSide: sideEl.dataset.diffSide || '',
-      };
-    }
-    const fp = el.dataset.filePath || el.dataset.diffFilePath;
+    const fp = el.dataset.filePath;
     if (!fp) return null;
     const target = { filePath: fp };
     if (el.dataset.blockIndex !== undefined) {
       target.blockIndex = el.dataset.blockIndex;
       if (el.dataset.startLine) target.startLine = el.dataset.startLine;
       if (el.dataset.endLine) target.endLine = el.dataset.endLine;
-      return target;
-    }
-    if (el.dataset.diffLineNum) {
-      target.diffLineNum = el.dataset.diffLineNum;
-      target.diffSide = el.dataset.diffSide || '';
     }
     return target;
-  }
-
-  function rememberKeyboardFocusFromNav(el) {
-    const target = navFocusTargetFromElement(el);
-    rememberKeyboardFocusTarget(target);
   }
 
   function clearKeyboardFocusTarget() {
@@ -2128,7 +2621,7 @@
       const fromEl = navFocusTargetFromElement(focusedElement);
       if (fromEl) return fromEl;
     }
-    const fp = focusedFilePath || (focusedElement && (focusedElement.dataset.filePath || focusedElement.dataset.diffFilePath));
+    const fp = focusedFilePath || (focusedElement && focusedElement.dataset.filePath);
     if (!fp) return null;
     const target = { filePath: fp };
     if (focusedBlockIndex !== null && focusedBlockIndex !== undefined && !isNaN(focusedBlockIndex)) {
@@ -2150,72 +2643,21 @@
         return n;
       }
     }
-    if (!target.diffLineNum) return null;
-    const side = target.diffSide || '';
-    for (let i = 0; i < navElements.length; i++) {
-      const n = navElements[i];
-      if (n.classList.contains('diff-split-row')) {
-        const sides = n.querySelectorAll('.diff-split-side[data-diff-line-num]');
-        for (let si = 0; si < sides.length; si++) {
-          const sideEl = sides[si];
-          if (sideEl.dataset.diffFilePath !== target.filePath) continue;
-          if (sideEl.dataset.diffLineNum === target.diffLineNum &&
-              (sideEl.dataset.diffSide || '') === side) {
-            return n;
-          }
-        }
-        continue;
-      }
-      if (n.dataset.diffFilePath !== target.filePath) continue;
-      if (n.classList.contains('diff-line') &&
-          n.dataset.diffLineNum === target.diffLineNum &&
-          (n.dataset.diffSide || '') === side) {
-        return n;
-      }
-    }
     return null;
   }
 
+  // Line the keyboard focus sits on: a markdown block (files mode) or a
+  // Pierre diff row (keyboardFocusTarget.diffLineNum, set by pierreFocus).
   function getFocusedCommentLocation() {
     const target = getKeyboardFocusTarget();
-    if (target) {
-      return {
-        filePath: target.filePath,
-        blockIndex: target.blockIndex !== undefined ? parseInt(target.blockIndex) : undefined,
-        lineNum: target.diffLineNum ? parseInt(target.diffLineNum) :
-          (target.startLine ? parseInt(target.startLine) : undefined),
-        side: target.diffSide || '',
-      };
-    }
-    if (!focusedElement) return null;
-    const fromEl = navFocusTargetFromElement(focusedElement);
-    if (fromEl) {
-      return {
-        filePath: fromEl.filePath,
-        blockIndex: fromEl.blockIndex !== undefined ? parseInt(fromEl.blockIndex) : undefined,
-        lineNum: fromEl.diffLineNum ? parseInt(fromEl.diffLineNum) :
-          (fromEl.startLine ? parseInt(fromEl.startLine) : undefined),
-        side: fromEl.diffSide || '',
-      };
-    }
-    const filePath = focusedElement.dataset.filePath || focusedElement.dataset.diffFilePath;
-    if (!filePath) return null;
-    if (focusedElement.dataset.blockIndex !== undefined) {
-      return {
-        filePath: filePath,
-        blockIndex: parseInt(focusedElement.dataset.blockIndex),
-        lineNum: focusedElement.dataset.startLine ? parseInt(focusedElement.dataset.startLine) : undefined,
-        side: '',
-      };
-    }
-    if (focusedElement.dataset.diffLineNum) {
-      return {
-        filePath: filePath,
-        lineNum: parseInt(focusedElement.dataset.diffLineNum),
-        side: focusedElement.dataset.diffSide || '',
-      };
-    }
-    return null;
+    if (!target) return null;
+    return {
+      filePath: target.filePath,
+      blockIndex: target.blockIndex !== undefined ? parseInt(target.blockIndex) : undefined,
+      lineNum: target.diffLineNum ? parseInt(target.diffLineNum) :
+        (target.startLine ? parseInt(target.startLine) : undefined),
+      side: target.diffSide || '',
+    };
   }
 
   function restoreKeyboardFocus() {
@@ -2226,19 +2668,8 @@
     document.querySelectorAll('.kb-nav.focused').forEach(function(el) { el.classList.remove('focused'); });
     focusedElement = match;
     match.classList.add('focused');
-    if (match.dataset.filePath) {
-      focusedFilePath = match.dataset.filePath;
-      focusedBlockIndex = parseInt(match.dataset.blockIndex);
-    } else {
-      const navTarget = navFocusTargetFromElement(match);
-      if (navTarget) {
-        focusedFilePath = navTarget.filePath;
-        focusedBlockIndex = null;
-      } else if (match.dataset.diffFilePath) {
-        focusedFilePath = match.dataset.diffFilePath;
-        focusedBlockIndex = null;
-      }
-    }
+    focusedFilePath = match.dataset.filePath;
+    focusedBlockIndex = parseInt(match.dataset.blockIndex);
   }
 
   function changeNavAnchorFromIdx(idx) {
@@ -2268,12 +2699,21 @@
   }
 
   function buildChangeGroups() {
-    // Remounting a deferred/lazy body rebuilds groups and would otherwise wipe
+    // A document re-render rebuilds the groups and would otherwise wipe
     // currentChangeIdx, breaking atEnd/atStart and wrap chaining on retry.
     const prevAnchor = changeNavAnchorFromIdx(currentChangeIdx);
     changeGroups = [];
     // Document view: color-coded change blocks + deletion markers
-    const docEls = document.querySelectorAll('.line-block-added, .line-block-modified, .deletion-marker');
+    // Crit owns and caches document annotations across Pierre unmounts. Keep
+    // their change groups available even when another file is in view.
+    const documents = pierreView && pierreViewActive()
+      ? files.map(function(file) { return pierreView.annotationElement('document:' + file.path); }).filter(Boolean)
+      : [document];
+    const docEls = documents.flatMap(function(root) {
+      return Array.from(root.querySelectorAll('.line-block-added, .line-block-modified, .deletion-marker'));
+    })
+      .map(function(el) { return el.closest('.native-table-annotation') || el; })
+      .filter(function(el, index, elements) { return elements.indexOf(el) === index; });
     // Diff view: diff-added and diff-removed blocks in rendered diff (file mode)
     const diffEls = document.querySelectorAll('.diff-view .line-block.diff-added, .diff-view .line-block.diff-removed, .diff-view-unified .line-block.diff-added, .diff-view-unified .line-block.diff-removed');
     const all = docEls.length > 0 ? docEls : diffEls;
@@ -2296,7 +2736,7 @@
 
   function isConsecutiveSibling(a, b) {
     // Check if b immediately follows a, skipping comment elements between them
-    let node = a.nextElementSibling;
+    let node = nextLogicalTableSibling(a);
     while (node && node !== b) {
       // A non-changed line-block in between breaks the group
       if (node.classList.contains('line-block') &&
@@ -2305,41 +2745,22 @@
           !node.classList.contains('diff-added') &&
           !node.classList.contains('diff-removed')) return false;
       // Deletion markers don't break the group
-      if (node.classList.contains('deletion-marker')) { node = node.nextElementSibling; continue; }
-      node = node.nextElementSibling;
+      if (node.classList.contains('deletion-marker')) { node = nextLogicalTableSibling(node); continue; }
+      node = nextLogicalTableSibling(node);
     }
     return node === b;
   }
 
-  function navigateToChange(dir, _mountedPath) {
-    // Empty groups: try mounting a deferred file that has diffs, then retry.
-    if (changeGroups.length === 0) {
-      const start = dir > 0 ? 0 : files.length - 1;
-      const step = dir > 0 ? 1 : -1;
-      for (let i = start; i >= 0 && i < files.length; i += step) {
-        if (!fileLikelyHasChanges(files[i])) continue;
-        if (fileSectionNeedsMount(files[i]) && files[i].path !== _mountedPath) {
-          mountFileForNav(files[i], function() { navigateToChange(dir, files[i].path); });
-          return;
-        }
-      }
-      return;
-    }
+  function nextLogicalTableSibling(node) {
+    if (node.nextElementSibling) return node.nextElementSibling;
+    const section = node.parentElement;
+    if (!section || section.tagName !== 'THEAD') return null;
+    const table = section.closest('table.native-table');
+    return table && table.tBodies.length ? table.tBodies[0].firstElementChild : null;
+  }
 
-    // At the last/first mounted change group — mount deferred neighbors first
-    // so n/N can reach off-screen file bodies.
-    if (currentChangeIdx >= 0 && currentChangeIdx < changeGroups.length) {
-      const atEnd = dir > 0 && currentChangeIdx === changeGroups.length - 1;
-      const atStart = dir < 0 && currentChangeIdx === 0;
-      if (atEnd || atStart) {
-        const curPath = changeGroups[currentChangeIdx].filePath;
-        const deferred = findDeferredFileForNav(curPath, null, dir, fileLikelyHasChanges);
-        if (deferred && deferred.path !== _mountedPath) {
-          mountFileForNav(deferred, function() { navigateToChange(dir, deferred.path); });
-          return;
-        }
-      }
-    }
+  function navigateToChange(dir) {
+    if (changeGroups.length === 0) return;
 
     // Remove previous flash
     document.querySelectorAll('.change-flash').forEach(function(el) { el.classList.remove('change-flash'); });
@@ -2383,36 +2804,33 @@
       }
     }
 
-    // Crossing into another file: mount any deferred file between so its
-    // changes aren't skipped.
-    if (currentChangeIdx >= 0 && currentChangeIdx < changeGroups.length && targetIdx >= 0) {
-      const fromPath = changeGroups[currentChangeIdx].filePath;
-      const toPath = changeGroups[targetIdx].filePath;
-      const wrapping = (dir > 0 && targetIdx < currentChangeIdx) || (dir < 0 && targetIdx > currentChangeIdx);
-      if (wrapping) {
-        const deferred = findDeferredFileForNav(fromPath, null, dir, fileLikelyHasChanges);
-        if (deferred && deferred.path !== _mountedPath) {
-          mountFileForNav(deferred, function() { navigateToChange(dir, deferred.path); });
-          return;
-        }
-      } else if (fromPath && toPath && fromPath !== toPath) {
-        const deferred = findDeferredFileForNav(fromPath, toPath, dir, fileLikelyHasChanges);
-        if (deferred && deferred.path !== _mountedPath) {
-          mountFileForNav(deferred, function() { navigateToChange(dir, deferred.path); });
-          return;
-        }
-      }
-    }
-
     currentChangeIdx = targetIdx;
     const group = changeGroups[currentChangeIdx];
-    group.elements[0].scrollIntoView({ block: 'center', behavior: 'instant' });
-    group.elements.forEach(function(el) { el.classList.add('change-flash'); });
-    focusedElement = group.elements[0];
-    focusedFilePath = group.filePath;
-    const bi = parseInt(group.elements[0].dataset.blockIndex);
-    if (!isNaN(bi)) focusedBlockIndex = bi;
-    updateChangeCounters();
+    const anchor = changeNavAnchorFromIdx(currentChangeIdx);
+    function focusGroup() {
+      // A stale document may have rebuilt while its file was mounting.
+      buildChangeGroups();
+      const index = findChangeIdxForAnchor(anchor);
+      if (index < 0) return;
+      currentChangeIdx = index;
+      const mounted = changeGroups[index];
+      if (!mounted.elements[0].isConnected) return;
+      mounted.elements[0].scrollIntoView({ block: 'center', behavior: 'instant' });
+      mounted.elements.forEach(function(el) { el.classList.add('change-flash'); });
+      focusedElement = mounted.elements[0];
+      focusedFilePath = mounted.filePath;
+      const bi = parseInt(mounted.elements[0].dataset.blockIndex);
+      if (!isNaN(bi)) focusedBlockIndex = bi;
+      updateChangeCounters();
+    }
+    if (!group.elements[0].isConnected && pierreView && pierreViewActive()) {
+      pierreView.scrollToFile(group.filePath).then(function() {
+        whenMounted(function() {
+          const annotation = pierreView && pierreView.annotationElement('document:' + group.filePath);
+          return annotation && annotation.isConnected;
+        }, focusGroup);
+      });
+    } else focusGroup();
   }
 
   function updateChangeCounters() {
@@ -2438,7 +2856,7 @@
   function saveOpenFormContent(filePath) {
     const fileForms = getFormsForFile(filePath);
     for (let i = 0; i < fileForms.length; i++) {
-      const ta = document.querySelector('.comment-form[data-form-key="' + fileForms[i].formKey + '"] textarea');
+      const ta = formTextarea(fileForms[i].formKey);
       if (ta) fileForms[i].draftBody = ta.value;
     }
     // Save expanded reply form state before DOM re-render
@@ -2455,11 +2873,7 @@
     }
   }
 
-  // opts.preserveDeferred keeps an off-screen body deferred across the
-  // re-render instead of mounting it, so a section above the viewport doesn't
-  // suddenly grow and shift what the reader is looking at. The mount observer
-  // fills it in once it scrolls near the viewport.
-  function renderFileByPath(filePath, opts) {
+  function renderFileByPath(filePath) {
     const file = getFileByPath(filePath);
     if (!file) return;
     saveOpenFormContent(filePath);
@@ -2467,22 +2881,9 @@
       if (!renderStoryFileByPath(filePath)) renderStory();
       return;
     }
-    const oldSection = document.getElementById('file-section-' + file.path);
-    if (!oldSection) { renderAllFiles(); return; }
-    const oldBody = oldSection.querySelector(':scope > .file-body');
-    const keepDeferred = !!(opts && opts.preserveDeferred) &&
-      !!oldBody && oldBody.getAttribute('data-body-deferred') === '1';
-    const newSection = renderFileSection(file);
-    oldSection.replaceWith(newSection);
-    if (newSection.open && !keepDeferred) {
-      if (file.lazy) loadLazyFile(newSection, file);
-      else ensureFileBodyMounted(newSection, file);
-    }
-    renderMermaidBlocks();
-    setupBodyMountObserver();
-    mountVisibleDeferredBodies();
-    rebuildNavList();
-    applyHideResolved();
+    if (!pierreView) { renderAllFiles(); return; }
+    refreshPierreFile(filePath);
+    updateTreeCommentBadges(filePath);
   }
 
   function currentRenderedFileSection(filePath) {
@@ -2499,46 +2900,10 @@
     return document.getElementById('file-section-' + filePath);
   }
 
-  function renderFileSection(file) {
-    // Use native <details>/<summary> for collapse — browser handles scroll natively
-    const section = document.createElement('details');
-    section.className = 'file-section';
-    section.id = 'file-section-' + file.path;
-    if (!file.collapsed) section.open = true;
-
-    const header = document.createElement('summary');
-    header.className = 'file-header';
-
-    // Intercept click to fix scroll BEFORE collapse (avoids flicker)
-    header.addEventListener('click', function(e) {
-      if (e.target.closest('.file-header-toggle') || e.target.closest('.file-header-viewed')) {
-        e.preventDefault();
-        return;
-      }
-      if (section.open) {
-        // Collapsing: correct scroll before content disappears
-        e.preventDefault();
-        if (section.getBoundingClientRect().top < 0) {
-          section.scrollIntoView({ behavior: 'instant' });
-        }
-        section.open = false;
-        file.collapsed = true;
-      }
-      // Expanding: let native <details> handle it
-    });
-    // open is set before this listener is attached, so the create-time open
-    // does not fire toggle here. Do not gate the first event — that would
-    // swallow the user's first collapse/expand.
-    section.addEventListener('toggle', function() {
-      file.collapsed = !section.open;
-      if (section.open) {
-        if (file.lazy) loadLazyFile(section, file);
-        else ensureFileBodyMounted(section, file);
-      } else if (!fileHasOpenLineForms(file.path)) {
-        deferFileBody(section);
-      }
-    });
-
+  // Fill a file header (name, badge, stats, markdown toggle, change nav,
+  // file-comment button, viewed checkbox). Shared by the classic <summary>
+  // header and Pierre's custom header slot.
+  function populateFileHeader(file, header) {
     const dirParts = file.path.split('/');
     const fileName = dirParts.pop();
     const dirPath = dirParts.length > 0 ? dirParts.join('/') + '/' : '';
@@ -2562,8 +2927,8 @@
       : '<span class="dir">' + escapeHtml(dirPath) + '</span><span class="filename">' + escapeHtml(fileName) + '</span>';
 
     header.innerHTML =
-      '<div class="file-header-chevron"><svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor"><path d="M12.78 5.22a.749.749 0 0 1 0 1.06l-4.25 4.25a.749.749 0 0 1-1.06 0L3.22 6.28a.749.749 0 1 1 1.06-1.06L8 8.939l3.72-3.719a.749.749 0 0 1 1.06 0Z"/></svg></div>' +
-      '<svg class="file-header-icon" viewBox="0 0 16 16" fill="var(--crit-editor-fg-muted)"><path fill-rule="evenodd" d="M3.75 1.5a.25.25 0 0 0-.25.25v12.5c0 .138.112.25.25.25h8.5a.25.25 0 0 0 .25-.25V6H9.75A1.75 1.75 0 0 1 8 4.25V1.5H3.75zm5.75.56v2.19c0 .138.112.25.25.25h2.19L9.5 2.06zM2 1.75C2 .784 2.784 0 3.75 0h5.086c.464 0 .909.184 1.237.513l3.414 3.414c.329.328.513.773.513 1.237v8.086A1.75 1.75 0 0 1 12.25 15h-8.5A1.75 1.75 0 0 1 2 13.25V1.75z"/></svg>' +
+      '<button type="button" class="file-header-chevron" aria-label="Toggle ' + escapeHtml(file.path) + '"><svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M12.78 5.22a.749.749 0 0 1 0 1.06l-4.25 4.25a.749.749 0 0 1-1.06 0L3.22 6.28a.749.749 0 1 1 1.06-1.06L8 8.939l3.72-3.719a.749.749 0 0 1 1.06 0Z"/></svg></button>' +
+      ICON_FILE +
       '<span class="file-header-name">' + renameHeader +
         '<button type="button" class="file-header-copy-path" aria-label="Copy file path">' + ICON_COPY_PATH + '</button>' +
       '</span>' +
@@ -2589,14 +2954,19 @@
       });
     })(file.path);
 
-    // Add document/diff toggle for markdown files that have diff hunks
-    // Hide when diffActive is on (header-level rendered diff overrides per-file toggle)
+    // Add document/diff toggle for markdown files that have diff hunks.
+    // In git mode with base content available, offer a third Rendered view:
+    // Previous-vs-Current split/unified (follows the existing split/unified
+    // toggle). Markdown only. Hide when diffActive is on (header-level
+    // rendered diff overrides per-file toggle).
     if (file.fileType === 'markdown' && file.diffHunks && file.diffHunks.length > 0 && !diffActive) {
+      const hasRendered = !!(file.previousLineBlocks && file.previousLineBlocks.length > 0);
       const toggle = document.createElement('div');
       toggle.className = 'file-header-toggle';
       toggle.innerHTML =
-        '<button type="button" class="toggle-btn' + (file.viewMode === 'document' ? ' active' : '') + '" data-mode="document">Document</button>' +
-        '<button type="button" class="toggle-btn' + (file.viewMode === 'diff' ? ' active' : '') + '" data-mode="diff">Diff</button>';
+        '<button type="button" class="toggle-btn' + (file.viewMode === 'document' ? ' active' : '') + '" data-mode="document" aria-pressed="' + (file.viewMode === 'document' ? 'true' : 'false') + '">Document</button>' +
+        (hasRendered ? '<button type="button" class="toggle-btn' + (file.viewMode === 'rendered-diff' ? ' active' : '') + '" data-mode="rendered-diff" aria-pressed="' + (file.viewMode === 'rendered-diff' ? 'true' : 'false') + '">Rendered</button>' : '') +
+        '<button type="button" class="toggle-btn' + (file.viewMode === 'diff' ? ' active' : '') + '" data-mode="diff" aria-pressed="' + (file.viewMode === 'diff' ? 'true' : 'false') + '">Diff</button>';
       toggle.addEventListener('click', function(e) {
         const btn = e.target.closest('.toggle-btn');
         if (!btn) return;
@@ -2661,204 +3031,16 @@
       toggleViewed(file.path);
     });
     header.appendChild(viewedLabel);
-
-    section.appendChild(header);
-
-    // File-level comments container (between header and file body)
-    // For orphaned files, render ALL comments here (no line blocks to anchor to)
-    const isOrphaned = file.orphaned;
-    const fileComments = isOrphaned
-      ? file.comments
-      : file.comments.filter(function(c) { return c.scope === 'file'; });
-    const fileForm = getFormsForFile(file.path).find(function(f) { return f.scope === 'file'; });
-    if (fileComments.length > 0 || (fileForm && !isOrphaned)) {
-      const fileCommentsContainer = document.createElement('div');
-      fileCommentsContainer.className = 'file-comments';
-      for (let ci = 0; ci < fileComments.length; ci++) {
-        const comment = fileComments[ci];
-        let el;
-        if (comment.resolved) {
-          el = createResolvedElement(comment, file.path);
-        } else {
-          el = createCommentElement(comment, file.path);
-        }
-        if (isOrphaned) {
-          el.classList.add('outdated-comment');
-          const badge = document.createElement('span');
-          badge.className = 'outdated-badge';
-          badge.textContent = 'Outdated';
-          const headerLeft = el.querySelector('.comment-header-left');
-          if (headerLeft) headerLeft.appendChild(badge);
-        }
-        fileCommentsContainer.appendChild(el);
-      }
-      if (fileForm && !isOrphaned) {
-        fileCommentsContainer.appendChild(createFileCommentForm(fileForm));
-      }
-      section.appendChild(fileCommentsContainer);
-    }
-
-    // File body — mount heavy diff/document DOM only while expanded. Keeping
-    // <details> open by default (GitHub-style) but deferring the body until it
-    // scrolls near the viewport keeps first paint cheap on large PRs.
-    const body = document.createElement('div');
-    body.className = 'file-body';
-    section.appendChild(body);
-
-    body.setAttribute('data-body-deferred', '1');
-
-    return section;
   }
 
-  function fileHasOpenLineForms(filePath) {
-    return getFormsForFile(filePath).some(function(f) { return f.scope !== 'file'; });
-  }
-
-  function loadLazyFile(section, file, onLoaded) {
-    if (!section.open) return;
-    if (!file.lazy) {
-      if (onLoaded) onLoaded(section);
-      return;
-    }
-    if (!file._lazyLoadCallbacks) file._lazyLoadCallbacks = [];
-    if (onLoaded) file._lazyLoadCallbacks.push(onLoaded);
-    if (file._lazyLoading) return;
-    file._lazyLoading = true;
-    section.classList.add('file-section-loading');
-
-    loadSingleFile({
-      path: file.path,
-      old_path: file.oldPath,
-      status: file.status,
-      file_type: file.fileType,
-      additions: file.additions,
-      deletions: file.deletions,
-    }, effectiveDiffScope()).then(function(loaded) {
-      // Copy loaded data into the existing file object
-      file.oldPath = loaded.oldPath;
-      file.content = loaded.content;
-      file.previousContent = loaded.previousContent;
-      file.comments = loaded.comments;
-      file.diffHunks = loaded.diffHunks;
-      file._autoExpandDone = false;
-      file.lineBlocks = loaded.lineBlocks;
-      file.previousLineBlocks = loaded.previousLineBlocks;
-      file.tocItems = loaded.tocItems;
-      file.diffTooLarge = loaded.diffTooLarge;
-      file.diffLoaded = loaded.diffLoaded;
-      file.lazy = false;
-      file._lazyLoading = false;
-      if (loaded.highlightCache) file.highlightCache = loaded.highlightCache;
-      if (loaded.lang) file.lang = loaded.lang;
-
-      const callbacks = file._lazyLoadCallbacks || [];
-      file._lazyLoadCallbacks = [];
-
-      // Re-render this file section in place (prefer live node if caller raced).
-      let liveSection = section;
-      if (!section.isConnected) {
-        liveSection = document.getElementById('file-section-' + file.path);
-        if (!liveSection) {
-          for (let i = 0; i < callbacks.length; i++) callbacks[i](null);
-          return;
-        }
-      }
-      liveSection.classList.remove('file-section-loading');
-      const newSection = renderFileSection(file);
-      newSection.open = liveSection.open;
-      liveSection.replaceWith(newSection);
-      // Always mount when open: observer may be suppressed (scrollToFile) and
-      // will not re-fire for an already-intersecting replacement section.
-      if (newSection.open) ensureFileBodyMounted(newSection, file);
-
-      // Update UI state
-      renderFileTree();
-      updateCommentCount();
-      setupBodyMountObserver();
-      rebuildNavList();
-      for (let i = 0; i < callbacks.length; i++) callbacks[i](newSection);
-    }).catch(function() {
-      file._lazyLoading = false;
-      const callbacks = file._lazyLoadCallbacks || [];
-      file._lazyLoadCallbacks = [];
-      // Guard against stale DOM node: only re-attach if still in the document
-      if (section.isConnected) section.classList.remove('file-section-loading');
-      for (let i = 0; i < callbacks.length; i++) callbacks[i](null);
-    });
-  }
-
-  function deferFileBody(section) {
-    const body = section.querySelector(':scope > .file-body');
-    if (!body || body.getAttribute('data-body-deferred') === '1') return;
-    body.innerHTML = '';
-    body.setAttribute('data-body-deferred', '1');
-    rebuildNavList();
-  }
-
-  function mountDeferredBody(section, file) {
-    const body = section.querySelector(':scope > .file-body');
-    if (!body || body.getAttribute('data-body-deferred') !== '1') return;
-    populateFileBody(body, file);
-    highlightQuotesInSection(section, file);
-  }
-
-  function ensureFileBodyMounted(section, file) {
-    if (!section || !file || file.lazy) return;
-    const body = section.querySelector(':scope > .file-body');
-    if (!body) return;
-    if (body.getAttribute('data-body-deferred') !== '1' && body.childElementCount > 0) return;
-    mountDeferredBody(section, file);
-    renderMermaidBlocks();
-    rebuildNavList();
-    applyHideResolved();
-  }
-
-  function populateFileBody(body, file) {
-    body.innerHTML = '';
-    body.removeAttribute('data-body-deferred');
-
-    const showDiff = file.viewMode === 'diff' || (file.fileType === 'code' && session.mode === 'git');
-
-    if (file.orphaned) {
-      const placeholder = document.createElement('div');
-      placeholder.className = 'diff-deleted-placeholder orphaned-placeholder';
-      placeholder.textContent = 'This file is no longer part of the review.';
-      body.appendChild(placeholder);
-    } else if (file.status === 'deleted' && (!file.diffHunks || file.diffHunks.length === 0)) {
-      const deleted = document.createElement('div');
-      deleted.className = 'diff-deleted-placeholder';
-      deleted.textContent = 'This file was deleted.';
-      body.appendChild(deleted);
-    } else if (file.status === 'renamed' && (!file.diffHunks || file.diffHunks.length === 0)) {
-      const renamed = document.createElement('div');
-      renamed.className = 'diff-deleted-placeholder rename-placeholder';
-      renamed.textContent = 'File renamed without changes.';
-      body.appendChild(renamed);
-    } else if (showDiff && file.diffTooLarge && !file.diffLoaded) {
-      let diffLineCount = 0;
-      if (file.diffHunks) {
-        for (let h = 0; h < file.diffHunks.length; h++) {
-          diffLineCount += (file.diffHunks[h].Lines || []).length;
-        }
-      }
-      const placeholder = document.createElement('div');
-      placeholder.className = 'diff-large-placeholder';
-      placeholder.innerHTML =
-        '<p>Large diff not rendered by default.</p>' +
-        '<p class="diff-large-meta">' + diffLineCount.toLocaleString() + ' lines changed</p>' +
-        '<button class="btn btn-sm">Load diff</button>';
-      placeholder.querySelector('button').addEventListener('click', function() {
-        file.diffLoaded = true;
-        renderFileByPath(file.path);
-      });
-      body.appendChild(placeholder);
-    } else if (showDiff) {
-      body.appendChild(renderDiffHunks(file));
-    } else if (diffActive && file.previousLineBlocks && file.previousLineBlocks.length > 0) {
-      body.appendChild(diffMode === 'split' ? renderRenderedDiffSplit(file) : renderRenderedDiffUnified(file));
-    } else {
-      body.appendChild(renderDocumentView(file));
-    }
+  // Body of a markdown file in Document view: the inter-round rendered diff
+  // when that toggle is on (files mode), otherwise the rendered document.
+  function populateDocumentBody(body, file) {
+    const roundDiff = diffActive && file.previousLineBlocks && file.previousLineBlocks.length > 0;
+    const renderedDiff = file.viewMode === 'rendered-diff' && file.previousLineBlocks && file.previousLineBlocks.length > 0;
+    body.replaceChildren((roundDiff || renderedDiff)
+      ? (diffMode === 'split' ? renderRenderedDiffSplit(file) : renderRenderedDiffUnified(file))
+      : renderDocumentView(file));
   }
 
   // ===== Rendered Diff View (Markdown, file mode) =====
@@ -2926,18 +3108,19 @@
       applyWordDiffPair(prevDiffBlocks[p], currDiffBlocks[p]);
     }
 
-    // Labels row
+    // Labels row (mode-aware: rounds in files mode, Before/After in git mode)
     const leftLabel = document.createElement('div');
     leftLabel.className = 'diff-view-side-label';
-    leftLabel.textContent = 'Previous round';
+    leftLabel.textContent = session.mode === 'git' ? 'Before' : 'Previous round';
     container.appendChild(leftLabel);
     const rightLabel = document.createElement('div');
     rightLabel.className = 'diff-view-side-label';
-    rightLabel.textContent = 'Current round';
+    rightLabel.textContent = session.mode === 'git' ? 'After' : 'Current round';
     container.appendChild(rightLabel);
 
     // Two-pointer merge for horizontal alignment
     const { commentsMap, rangeSet: commentRangeSet } = buildCommentIndices(file.comments);
+    const fileForms = getFormsForFile(file.path);
     let oldIdx = 0, newIdx = 0;
 
     while (oldIdx < prevBlocks.length || newIdx < currBlocks.length) {
@@ -2948,30 +3131,30 @@
 
       if (oldIdx >= prevBlocks.length) {
         // Old exhausted — remaining new blocks are additions
-        rightCell.appendChild(renderUnifiedBlock(currBlocks[newIdx], 'diff-added', file, true, newIdx, commentsMap, commentRangeSet));
+        rightCell.appendChild(renderUnifiedBlock(currBlocks[newIdx], 'diff-added', file, true, newIdx, commentsMap, commentRangeSet, fileForms));
         newIdx++;
       } else if (newIdx >= currBlocks.length) {
         // New exhausted — remaining old blocks are deletions
-        leftCell.appendChild(renderUnifiedBlock(prevBlocks[oldIdx], 'diff-removed', file, false, oldIdx, null, null));
+        leftCell.appendChild(renderUnifiedBlock(prevBlocks[oldIdx], 'diff-removed', file, false, oldIdx, null, null, fileForms));
         oldIdx++;
       } else if (prevBlocks[oldIdx].isDiff && currBlocks[newIdx].isDiff) {
         // Both changed — paired change
-        leftCell.appendChild(renderUnifiedBlock(prevBlocks[oldIdx], 'diff-removed', file, false, oldIdx, null, null));
-        rightCell.appendChild(renderUnifiedBlock(currBlocks[newIdx], 'diff-added', file, true, newIdx, commentsMap, commentRangeSet));
+        leftCell.appendChild(renderUnifiedBlock(prevBlocks[oldIdx], 'diff-removed', file, false, oldIdx, null, null, fileForms));
+        rightCell.appendChild(renderUnifiedBlock(currBlocks[newIdx], 'diff-added', file, true, newIdx, commentsMap, commentRangeSet, fileForms));
         oldIdx++;
         newIdx++;
       } else if (prevBlocks[oldIdx].isDiff) {
         // Old removed only — spacer on right
-        leftCell.appendChild(renderUnifiedBlock(prevBlocks[oldIdx], 'diff-removed', file, false, oldIdx, null, null));
+        leftCell.appendChild(renderUnifiedBlock(prevBlocks[oldIdx], 'diff-removed', file, false, oldIdx, null, null, fileForms));
         oldIdx++;
       } else if (currBlocks[newIdx].isDiff) {
         // New added only — spacer on left
-        rightCell.appendChild(renderUnifiedBlock(currBlocks[newIdx], 'diff-added', file, true, newIdx, commentsMap, commentRangeSet));
+        rightCell.appendChild(renderUnifiedBlock(currBlocks[newIdx], 'diff-added', file, true, newIdx, commentsMap, commentRangeSet, fileForms));
         newIdx++;
       } else {
         // Both unchanged — render both, advance both
-        leftCell.appendChild(renderUnifiedBlock(prevBlocks[oldIdx], null, file, false, oldIdx, null, null));
-        rightCell.appendChild(renderUnifiedBlock(currBlocks[newIdx], null, file, true, newIdx, commentsMap, commentRangeSet));
+        leftCell.appendChild(renderUnifiedBlock(prevBlocks[oldIdx], null, file, false, oldIdx, null, null, fileForms));
+        rightCell.appendChild(renderUnifiedBlock(currBlocks[newIdx], null, file, true, newIdx, commentsMap, commentRangeSet, fileForms));
         oldIdx++;
         newIdx++;
       }
@@ -2980,6 +3163,7 @@
       container.appendChild(rightCell);
     }
 
+    attachDocGutterMouseHandler(container);
     return container;
   }
 
@@ -2992,7 +3176,9 @@
 
   // Render a single block for the unified diff view.
   // When commentable=true, includes gutter, keyboard nav, comments. Otherwise read-only.
-  function renderUnifiedBlock(block, diffClass, file, commentable, blockIndex, commentsMap, commentRangeSet) {
+  // fileForms is threaded down from the top-level render (one filtered array
+  // per file render instead of one per block); callers must pass it.
+  function renderUnifiedBlock(block, diffClass, file, commentable, blockIndex, commentsMap, commentRangeSet, fileForms) {
     const frag = document.createDocumentFragment();
 
     const lineBlockEl = document.createElement('div');
@@ -3026,7 +3212,8 @@
       lineAdd.className = 'line-add';
       lineAdd.textContent = '+';
       commentGutter.appendChild(lineAdd);
-      commentGutter.addEventListener('mousedown', handleGutterMouseDown);
+      // Mousedown is delegated once per container (attachDocGutterMouseHandler),
+      // not per gutter — see #657 for the diff-button equivalent.
       lineBlockEl.appendChild(commentGutter);
     } else {
       // Non-commentable block: still add gutter but mark as read-only
@@ -3063,10 +3250,10 @@
           frag.appendChild(createCommentElement(blockComments[ci], file.path));
         }
       }
-      const fileForms = getFormsForFile(file.path);
-      for (let fi = 0; fi < fileForms.length; fi++) {
-        if (!fileForms[fi].editingId && fileForms[fi].afterBlockIndex === blockIndex) {
-          frag.appendChild(createCommentForm(fileForms[fi]));
+      const forms = fileForms || getFormsForFile(file.path);
+      for (let fi = 0; fi < forms.length; fi++) {
+        if (!forms[fi].editingId && forms[fi].afterBlockIndex === blockIndex) {
+          frag.appendChild(createCommentForm(forms[fi]));
         }
       }
     }
@@ -3083,6 +3270,7 @@
     const newBlocks = file.lineBlocks;
 
     const { commentsMap, rangeSet: commentRangeSet } = buildCommentIndices(file.comments);
+    const fileForms = getFormsForFile(file.path);
 
     // Two-pointer merge: walk both block lists simultaneously
     let oldIdx = 0;
@@ -3091,11 +3279,11 @@
     while (oldIdx < oldBlocks.length || newIdx < newBlocks.length) {
       if (oldIdx >= oldBlocks.length) {
         // Old exhausted — remaining new blocks are additions
-        container.appendChild(renderUnifiedBlock(newBlocks[newIdx], 'diff-added', file, true, newIdx, commentsMap, commentRangeSet));
+        container.appendChild(renderUnifiedBlock(newBlocks[newIdx], 'diff-added', file, true, newIdx, commentsMap, commentRangeSet, fileForms));
         newIdx++;
       } else if (newIdx >= newBlocks.length) {
         // New exhausted — remaining old blocks are deletions
-        container.appendChild(renderUnifiedBlock(oldBlocks[oldIdx], 'diff-removed', file, false, oldIdx, null, null));
+        container.appendChild(renderUnifiedBlock(oldBlocks[oldIdx], 'diff-removed', file, false, oldIdx, null, null, fileForms));
         oldIdx++;
       } else if (classifyBlock(oldBlocks[oldIdx], lineSets.removed)) {
         // Collect consecutive removed blocks
@@ -3119,23 +3307,24 @@
         }
         // Emit all removed then all added
         for (let ri = 0; ri < removedRun.length; ri++) {
-          container.appendChild(renderUnifiedBlock(oldBlocks[removedRun[ri]], 'diff-removed', file, false, removedRun[ri], null, null));
+          container.appendChild(renderUnifiedBlock(oldBlocks[removedRun[ri]], 'diff-removed', file, false, removedRun[ri], null, null, fileForms));
         }
         for (let ai = 0; ai < addedRun.length; ai++) {
-          container.appendChild(renderUnifiedBlock(newBlocks[addedRun[ai]], 'diff-added', file, true, addedRun[ai], commentsMap, commentRangeSet));
+          container.appendChild(renderUnifiedBlock(newBlocks[addedRun[ai]], 'diff-added', file, true, addedRun[ai], commentsMap, commentRangeSet, fileForms));
         }
       } else if (classifyBlock(newBlocks[newIdx], lineSets.added)) {
         // New block is added (no preceding removal) — emit with green highlight + comments
-        container.appendChild(renderUnifiedBlock(newBlocks[newIdx], 'diff-added', file, true, newIdx, commentsMap, commentRangeSet));
+        container.appendChild(renderUnifiedBlock(newBlocks[newIdx], 'diff-added', file, true, newIdx, commentsMap, commentRangeSet, fileForms));
         newIdx++;
       } else {
         // Both unchanged — emit new block once (with comments), advance both
-        container.appendChild(renderUnifiedBlock(newBlocks[newIdx], null, file, true, newIdx, commentsMap, commentRangeSet));
+        container.appendChild(renderUnifiedBlock(newBlocks[newIdx], null, file, true, newIdx, commentsMap, commentRangeSet, fileForms));
         newIdx++;
         oldIdx++;
       }
     }
 
+    attachDocGutterMouseHandler(container);
     return container;
   }
 
@@ -3207,11 +3396,62 @@
       }
     }
 
+    let activeTableId = null;
+    let activeTableHead = null;
+    let activeTableBody = null;
+
+    function nativeTableColCount(section) {
+      const table = section.closest('table');
+      const sample = table && table.querySelector('tr.line-block:not(.native-table-separator)');
+      return (sample && sample.cells.length) || 1;
+    }
+
+    function appendTableAnnotation(section, element) {
+      const row = document.createElement('tr');
+      row.className = 'native-table-annotation';
+      if (element.dataset.filePath) row.dataset.filePath = element.dataset.filePath;
+      const cell = document.createElement('td');
+      cell.colSpan = nativeTableColCount(section);
+      cell.appendChild(element);
+      row.appendChild(cell);
+      section.appendChild(row);
+    }
+
+    // Hoisted: one filtered array per render instead of one per block
+    // (activeForms is stable within a synchronous render pass).
+    const docFileForms = getFormsForFile(file.path);
+
     for (let bi = 0; bi < file.lineBlocks.length; bi++) {
       const block = file.lineBlocks[bi];
+      const isTableBlock = !!block.tableId;
+      if (isTableBlock && block.tableId !== activeTableId) {
+        const wrapper = document.createElement('div');
+        wrapper.className = 'native-table-wrapper';
+        const table = document.createElement('table');
+        table.className = 'native-table';
+        activeTableHead = document.createElement('thead');
+        activeTableBody = document.createElement('tbody');
+        table.appendChild(activeTableHead);
+        table.appendChild(activeTableBody);
+        wrapper.appendChild(table);
+        container.appendChild(wrapper);
+        activeTableId = block.tableId;
+      } else if (!isTableBlock) {
+        activeTableId = null;
+        activeTableHead = null;
+        activeTableBody = null;
+      }
+      const tableSection = isTableBlock && block.tableSection === 'thead'
+        ? activeTableHead
+        : activeTableBody;
 
-      const lineBlockEl = document.createElement('div');
+      const lineBlockEl = document.createElement(isTableBlock ? 'tr' : 'div');
       lineBlockEl.className = 'line-block kb-nav';
+      if (isTableBlock && block.cssClass) {
+        block.cssClass.split(/\s+/).forEach(function(className) {
+          if (className) lineBlockEl.classList.add(className);
+        });
+      }
       lineBlockEl.dataset.blockIndex = bi;
       lineBlockEl.dataset.startLine = block.startLine;
       lineBlockEl.dataset.endLine = block.endLine;
@@ -3253,36 +3493,53 @@
       commentGutter.dataset.endLine = block.endLine;
       commentGutter.dataset.filePath = file.path;
 
-      // Drag indicators: + at endpoints, blue line between
+      // Match Pierre: one gutter utility at the bottom of the selected range.
       if (dragState && dragState.filePath === file.path && selectionStart !== null && selectionEnd !== null) {
-        const isAnchorBlock = block.startLine <= dragState.anchorEndLine && block.endLine >= dragState.anchorStartLine;
-        const isCurrentBlock = block.startLine <= dragState.currentEndLine && block.endLine >= dragState.currentStartLine;
-        const inRange = block.startLine >= selectionStart && block.endLine <= selectionEnd;
-        if (isAnchorBlock || isCurrentBlock) commentGutter.classList.add('drag-endpoint');
-        if (inRange) {
-          commentGutter.classList.add('drag-range');
-          if (block.startLine === selectionStart) commentGutter.classList.add('drag-range-start');
-          if (block.endLine === selectionEnd) commentGutter.classList.add('drag-range-end');
-        }
+        if (block.startLine <= selectionEnd && block.endLine >= selectionEnd) commentGutter.classList.add('drag-endpoint');
       }
 
       const lineAdd = document.createElement('span');
       lineAdd.className = 'line-add';
       lineAdd.textContent = '+';
       commentGutter.appendChild(lineAdd);
-      commentGutter.addEventListener('mousedown', handleGutterMouseDown);
-
-      // Content
-      const content = document.createElement('div');
-      content.className = buildContentClasses(block);
-      let html = block.html;
-      html = processTaskLists(html);
-      html = rewriteImageSrcs(html, file.path);
-      content.innerHTML = html;
+      // Mousedown is delegated once per container (attachDocGutterMouseHandler).
 
       gutter.appendChild(commentGutter);
-      lineBlockEl.appendChild(gutter);
-      lineBlockEl.appendChild(content);
+      if (isTableBlock) {
+        const gutterCell = document.createElement('td');
+        gutterCell.className = 'native-table-gutter';
+        gutterCell.appendChild(gutter);
+        lineBlockEl.appendChild(gutterCell);
+
+        if (block.cssClass && block.cssClass.indexOf('table-separator') !== -1) {
+          lineBlockEl.classList.add('native-table-separator');
+          const separatorCell = document.createElement('td');
+          separatorCell.colSpan = 100;
+          lineBlockEl.appendChild(separatorCell);
+        } else {
+          let html = processTaskLists(block.nativeRowHtml || block.html);
+          html = rewriteImageSrcs(html, file.path);
+          const scratch = document.createElement('table');
+          scratch.innerHTML = '<tbody>' + html + '</tbody>';
+          const renderedRow = scratch.querySelector('tr');
+          if (renderedRow) {
+            while (renderedRow.firstChild) {
+              const cell = renderedRow.firstChild;
+              cell.className = buildContentClasses(block) + (cell.className ? ' ' + cell.className : '');
+              lineBlockEl.appendChild(cell);
+            }
+          }
+        }
+      } else {
+        const content = document.createElement('div');
+        content.className = buildContentClasses(block);
+        let html = block.html;
+        html = processTaskLists(html);
+        html = rewriteImageSrcs(html, file.path);
+        content.innerHTML = html;
+        lineBlockEl.appendChild(gutter);
+        lineBlockEl.appendChild(content);
+      }
 
       // Insert deletion marker before this block if deletions occurred before it
       if (changeInfo && bi === 0 && deletionMarkerMap[0]) {
@@ -3290,10 +3547,12 @@
         marker0.className = 'deletion-marker';
         marker0.dataset.filePath = file.path;
         marker0.textContent = '\u2212' + deletionMarkerMap[0].count + ' line' + (deletionMarkerMap[0].count !== 1 ? 's' : '');
-        container.appendChild(marker0);
+        if (isTableBlock) appendTableAnnotation(tableSection, marker0);
+        else container.appendChild(marker0);
       }
 
-      container.appendChild(lineBlockEl);
+      if (isTableBlock) tableSection.appendChild(lineBlockEl);
+      else container.appendChild(lineBlockEl);
 
       // Insert deletion marker after this block if deletions occurred after it
       if (changeInfo && deletionMarkerMap[block.endLine]) {
@@ -3301,34 +3560,35 @@
         marker.className = 'deletion-marker';
         marker.dataset.filePath = file.path;
         marker.textContent = '\u2212' + deletionMarkerMap[block.endLine].count + ' line' + (deletionMarkerMap[block.endLine].count !== 1 ? 's' : '');
-        container.appendChild(marker);
+        if (isTableBlock) appendTableAnnotation(tableSection, marker);
+        else container.appendChild(marker);
       }
 
       // Comments after block
       for (const comment of blockComments) {
         if (comment.resolved) {
-          container.appendChild(createResolvedElement(comment, file.path));
+          const commentEl = createResolvedElement(comment, file.path);
+          if (isTableBlock) appendTableAnnotation(tableSection, commentEl);
+          else container.appendChild(commentEl);
         } else {
-          container.appendChild(createCommentElement(comment, file.path));
+          const commentEl = createCommentElement(comment, file.path);
+          if (isTableBlock) appendTableAnnotation(tableSection, commentEl);
+          else container.appendChild(commentEl);
         }
       }
 
       // Comment form
-      const fileForms = getFormsForFile(file.path);
-      for (let fi = 0; fi < fileForms.length; fi++) {
-        if (!fileForms[fi].editingId && fileForms[fi].afterBlockIndex === bi) {
-          container.appendChild(createCommentForm(fileForms[fi]));
+      for (let fi = 0; fi < docFileForms.length; fi++) {
+        if (!docFileForms[fi].editingId && docFileForms[fi].afterBlockIndex === bi) {
+          const formEl = createCommentForm(docFileForms[fi]);
+          if (isTableBlock) appendTableAnnotation(tableSection, formEl);
+          else container.appendChild(formEl);
         }
       }
     }
 
+    attachDocGutterMouseHandler(container);
     return container;
-  }
-
-  // ===== Diff Hunk View (Code Files) =====
-  function renderDiffHunks(file) {
-    if (diffMode === 'split') return renderDiffSplit(file);
-    return renderDiffUnified(file);
   }
 
 
@@ -3338,200 +3598,11 @@
   const applyWordDiffToHtml = window.crit.diffRenderer.applyWordDiffToHtml;
   const htmlToText = window.crit.diffRenderer.htmlToText;
   const applyWordDiffPair = window.crit.diffRenderer.applyWordDiffPair;
-  const buildHunkWordDiffs = window.crit.diffRenderer.buildHunkWordDiffs;
-  const buildSplitChangeRows = window.crit.diffRenderer.buildSplitChangeRows;
+  const resolveTextSelectionLineRange = window.crit.diffRenderer.resolveTextSelectionLineRange;
+  const selectedTextWithinElements = window.crit.diffRenderer.selectedTextWithinElements;
 
 
   // ===== Diff Gutter Drag (multi-line comment selection) =====
-  let diffDragState = null; // { filePath, side, anchorLine, currentLine }
-
-  // Tag a diff line element with data attributes for drag detection + keyboard nav
-  // For split mode, navEl (the row) gets kb-nav only; el (the side) carries line attrs.
-  function tagDiffLine(el, filePath, lineNum, side, navEl) {
-    el.dataset.diffFilePath = filePath;
-    el.dataset.diffLineNum = lineNum;
-    el.dataset.diffSide = side || '';
-    const nav = navEl || el;
-    if (!nav.classList.contains('kb-nav')) {
-      nav.classList.add('kb-nav');
-    }
-    if (nav === el) {
-      nav.dataset.diffFilePath = filePath;
-      nav.dataset.diffLineNum = lineNum;
-      nav.dataset.diffSide = side || '';
-    }
-  }
-
-  // Creates a dedicated comment gutter column element with a + button.
-  // Returns the element to insert between line numbers and content.
-  function makeDiffCommentGutter(filePath, lineNum, side, visualIdx) {
-    const col = document.createElement('div');
-    col.className = 'diff-comment-gutter';
-    if (!lineNum) return col; // empty placeholder for lines without numbers
-
-    // During drag, show + at anchor and current line, blue line between
-    const sideMatch = diffMode === 'split' ? diffDragState && diffDragState.side === (side || '') : true;
-    if (diffDragState && diffDragState.filePath === filePath && sideMatch && selectionStart !== null && selectionEnd !== null) {
-      let isAnchor, isCurrent, inRange, isRangeStart, isRangeEnd;
-      if (diffMode !== 'split' && visualIdx !== undefined && unifiedVisualStart !== null) {
-        // Unified mode: use visual indices (old/new line numbers are in different spaces)
-        isAnchor = visualIdx === diffDragState.anchorVisualIdx;
-        isCurrent = visualIdx === diffDragState.currentVisualIdx;
-        inRange = visualIdx >= unifiedVisualStart && visualIdx <= unifiedVisualEnd;
-        isRangeStart = visualIdx === unifiedVisualStart;
-        isRangeEnd = visualIdx === unifiedVisualEnd;
-      } else {
-        isAnchor = lineNum === diffDragState.anchorLine;
-        isCurrent = lineNum === diffDragState.currentLine;
-        inRange = lineNum >= selectionStart && lineNum <= selectionEnd;
-        isRangeStart = lineNum === selectionStart;
-        isRangeEnd = lineNum === selectionEnd;
-      }
-      if (isAnchor || isCurrent) col.classList.add('drag-endpoint');
-      if (inRange) {
-        col.classList.add('drag-range');
-        if (isRangeStart) col.classList.add('drag-range-start');
-        if (isRangeEnd) col.classList.add('drag-range-end');
-      }
-    }
-
-    const btn = document.createElement('button');
-    btn.className = 'diff-comment-btn';
-    btn.textContent = '+';
-    btn.dataset.filePath = filePath;
-    btn.dataset.lineNum = lineNum;
-    btn.dataset.side = side || '';
-    if (visualIdx !== undefined) btn.dataset.visualIdx = visualIdx;
-    // Mouse drag-init is delegated once on the diff container
-    // (attachDiffMouseHandler) rather than attached per-button. A large diff
-    // can contain thousands of these buttons, and one mousedown listener per
-    // button stalled the main thread for several seconds on render (#657).
-    col.appendChild(btn);
-    return col;
-  }
-
-  // Shared drag-init used by both the desktop mousedown handler on
-  // .diff-comment-btn and the touch pointerdown handler on .diff-gutter-num
-  // (added in attachDiffTouchHandler below for F4 mobile reliability).
-  function beginDiffCommentDrag(fp, ln, s, vi) {
-    diffDragState = { filePath: fp, side: s, anchorLine: ln, currentLine: ln, anchorVisualIdx: vi, currentVisualIdx: vi };
-    activeFilePath = fp;
-    selectionStart = ln;
-    selectionEnd = ln;
-    if (diffMode !== 'split' && vi !== undefined) {
-      unifiedVisualStart = vi;
-      unifiedVisualEnd = vi;
-    }
-    renderFileByPath(fp);
-    document.body.classList.add('dragging');
-  }
-
-  // F4: on touch devices, the desktop .diff-comment-btn affordance is
-  // invisible (no hover ever fires) and the user instead sees the `+`
-  // prefix that F3 puts on .diff-gutter-num. Make .diff-gutter-num itself
-  // a touch-tap target by delegating pointerdown on the diff container.
-  // The button's data attrs are co-located on the sibling .diff-comment-btn
-  // inside the same row's .diff-comment-gutter.
-  function attachDiffTouchHandler(container) {
-    container.addEventListener('pointerdown', function(e) {
-      if (e.pointerType !== 'touch') return;
-      const num = e.target.closest('.diff-gutter-num');
-      if (!num) return;
-      const row = num.closest('.diff-line, .diff-split-side');
-      if (!row) return;
-      const btn = row.querySelector('.diff-comment-btn');
-      if (!btn) return; // line not commentable
-      e.preventDefault();
-      e.stopPropagation();
-      const fp = btn.dataset.filePath;
-      const ln = parseInt(btn.dataset.lineNum);
-      const s = btn.dataset.side || '';
-      const vi = btn.dataset.visualIdx !== undefined ? parseInt(btn.dataset.visualIdx) : undefined;
-      beginDiffCommentDrag(fp, ln, s, vi);
-      document.addEventListener('pointermove', handleDiffDragMove);
-      document.addEventListener('pointerup', handleDiffDragEnd);
-    });
-  }
-
-  // Desktop mouse path: delegate a single mousedown on the diff container
-  // instead of attaching one listener per .diff-comment-btn. On a large diff
-  // the per-button approach wired up thousands of listeners and stalled the
-  // main thread for several seconds on render (#657). One delegated handler is
-  // O(1) regardless of diff size. Mirrors attachDiffTouchHandler above.
-  function attachDiffMouseHandler(container) {
-    container.addEventListener('mousedown', function(e) {
-      const btn = e.target.closest('.diff-comment-btn');
-      if (!btn || !container.contains(btn)) return;
-      e.preventDefault();
-      e.stopPropagation();
-      const fp = btn.dataset.filePath;
-      const ln = parseInt(btn.dataset.lineNum);
-      const s = btn.dataset.side || '';
-      const vi = btn.dataset.visualIdx !== undefined ? parseInt(btn.dataset.visualIdx) : undefined;
-      beginDiffCommentDrag(fp, ln, s, vi);
-      document.addEventListener('mousemove', handleDiffDragMove);
-      document.addEventListener('mouseup', handleDiffDragEnd);
-    });
-  }
-
-  function handleDiffDragMove(e) {
-    if (!diffDragState) return;
-    const el = document.elementFromPoint(e.clientX, e.clientY);
-    if (!el) return;
-    // Find the nearest diff line with data attributes
-    const diffLine = el.closest('[data-diff-line-num]');
-    if (!diffLine || diffLine.dataset.diffFilePath !== diffDragState.filePath) return;
-    // In split mode, restrict to the same side; in unified, allow crossing add/del
-    if (diffMode === 'split') {
-      if ((diffLine.dataset.diffSide || '') !== diffDragState.side) return;
-    }
-
-    const hoverLine = parseInt(diffLine.dataset.diffLineNum);
-    if (isNaN(hoverLine) || hoverLine === 0) return;
-
-    diffDragState.currentLine = hoverLine;
-    selectionStart = Math.min(diffDragState.anchorLine, hoverLine);
-    selectionEnd = Math.max(diffDragState.anchorLine, hoverLine);
-
-    // Unified mode: track visual indices for cross-number-space drag
-    if (diffMode !== 'split' && diffLine.dataset.diffVisualIdx !== undefined) {
-      const hoverVisualIdx = parseInt(diffLine.dataset.diffVisualIdx);
-      diffDragState.currentVisualIdx = hoverVisualIdx;
-      unifiedVisualStart = Math.min(diffDragState.anchorVisualIdx, hoverVisualIdx);
-      unifiedVisualEnd = Math.max(diffDragState.anchorVisualIdx, hoverVisualIdx);
-    }
-    updateDragSelectionVisuals(diffDragState.filePath);
-  }
-
-  function handleDiffDragEnd() {
-    // Remove both mouse and pointer listeners — desktop attaches mouse
-    // listeners via the delegated mousedown handler on the diff container,
-    // touch attaches pointer listeners via attachDiffTouchHandler. Cleaning
-    // both is safe (removeEventListener is a no-op if not attached).
-    document.removeEventListener('mousemove', handleDiffDragMove);
-    document.removeEventListener('mouseup', handleDiffDragEnd);
-    document.removeEventListener('pointermove', handleDiffDragMove);
-    document.removeEventListener('pointerup', handleDiffDragEnd);
-    document.body.classList.remove('dragging');
-
-    if (!diffDragState) return;
-    const rangeStart = Math.min(diffDragState.anchorLine, diffDragState.currentLine);
-    const rangeEnd = Math.max(diffDragState.anchorLine, diffDragState.currentLine);
-
-    const fp = diffDragState.filePath;
-    const side = diffDragState.side;
-    diffDragState = null;
-    unifiedVisualStart = null;
-    unifiedVisualEnd = null;
-    openForm({
-      filePath: fp,
-      afterBlockIndex: null,
-      startLine: rangeStart,
-      endLine: rangeEnd,
-      editingId: null,
-      side: side,
-    });
-  }
 
   // Pre-expand spacer gaps that contain comments so comments render inline
   // instead of falling through to the "outdated" section. Modifies file.diffHunks in place.
@@ -3604,391 +3675,38 @@
     return '@@ -' + oldStart + ',' + oldCount + ' +' + newStart + ',' + newCount + ' @@' + suffix;
   }
 
-  // Expand N context lines downward from the previous hunk (top of gap).
-  // Inserts a bridge hunk after prevIdx.
-  function expandDown(file, prevIdx, count) {
-    if (!file.content) return;
-    const hunks = file.diffHunks;
-    const prevHunk = hunks[prevIdx];
-    const prevNewEnd = prevHunk.NewStart + prevHunk.NewCount;
-    const prevOldEnd = prevHunk.OldStart + prevHunk.OldCount;
-
-    const lines = buildContextLines(file, prevNewEnd, prevOldEnd, count);
-    const bridge = {
-      OldStart: prevOldEnd,
-      OldCount: count,
-      NewStart: prevNewEnd,
-      NewCount: count,
-      Header: buildHunkHeader(prevOldEnd, count, prevNewEnd, count, ''),
-      Lines: lines
-    };
-    hunks.splice(prevIdx + 1, 0, bridge);
-    renderFileByPath(file.path);
-  }
-
-  // Expand N context lines upward from the next hunk (bottom of gap).
-  // Inserts a bridge hunk before nextIdx.
-  function expandUp(file, nextIdx, count) {
-    if (!file.content) return;
-    const hunks = file.diffHunks;
-    const nextHunk = hunks[nextIdx];
-    const startNew = nextHunk.NewStart - count;
-    const startOld = nextHunk.OldStart - count;
-
-    const lines = buildContextLines(file, startNew, startOld, count);
-    const bridge = {
-      OldStart: startOld,
-      OldCount: count,
-      NewStart: startNew,
-      NewCount: count,
-      Header: buildHunkHeader(startOld, count, startNew, count, ''),
-      Lines: lines
-    };
-    hunks.splice(nextIdx, 0, bridge);
-    renderFileByPath(file.path);
-  }
-
-  // Expand all remaining context lines in a gap, merging prev + context + next into one hunk.
-  function expandAll(file, prevIdx, nextIdx) {
-    if (!file.content) return;
-    const hunks = file.diffHunks;
-    const prevHunk = hunks[prevIdx];
-    const nextHunk = hunks[nextIdx];
-    const prevNewEnd = prevHunk.NewStart + prevHunk.NewCount;
-    const prevOldEnd = prevHunk.OldStart + prevHunk.OldCount;
-    const gap = nextHunk.NewStart - prevNewEnd;
-
-    const contextLines = buildContextLines(file, prevNewEnd, prevOldEnd, gap);
-    const mergedOldCount = (nextHunk.OldStart + nextHunk.OldCount) - prevHunk.OldStart;
-    const mergedNewCount = (nextHunk.NewStart + nextHunk.NewCount) - prevHunk.NewStart;
-    const merged = {
-      OldStart: prevHunk.OldStart,
-      OldCount: mergedOldCount,
-      NewStart: prevHunk.NewStart,
-      NewCount: mergedNewCount,
-      Header: buildHunkHeader(prevHunk.OldStart, mergedOldCount, prevHunk.NewStart, mergedNewCount, prevHunk.Header),
-      Lines: prevHunk.Lines.concat(contextLines, nextHunk.Lines)
-    };
-    hunks.splice(prevIdx, nextIdx - prevIdx + 1, merged);
-    renderFileByPath(file.path);
-  }
-
-  const EXPAND_STEP = 20;
-
   // ===== LSP definition jump =====
 
-  // lspJumpToLocation reveals a definition target inside the review UI.
-  // Resolves true when handled; false tells crit-lsp to fall back to its
-  // peek popup (story view, missing file, or line outside expandable hunks).
+  // lspJumpToLocation reveals a definition target inside the review list.
+  // Resolves true when handled; false tells crit-lsp to fall back to its peek
+  // popup (story view, file not in the review, or a line the diff does not
+  // render, e.g. inside collapsed context).
   function lspJumpToLocation(loc) {
-    return new Promise(function (resolve) {
-      if (!loc.in_session || storyActive()) return resolve(false);
-      const file = getFileByPath(loc.path);
-      const section = document.getElementById('file-section-' + loc.path);
-      if (!file || !section) return resolve(false);
-      if (!section.open) section.open = true;
-      // Same suppression as scrollToFile: after a long-distance jump the
-      // observer mounts adjacent bodies, whose height changes would push the
-      // target line back out of view.
-      ignoreTreeObserverUntil = Date.now() + 200;
-      suppressBodyMountObserver(500);
-      const attempt = function () {
-        resolve(revealDiffLine(file, loc.path, loc.line));
-      };
-      if (file.lazy) {
-        loadLazyFile(section, file, function () { requestAnimationFrame(attempt); });
-        return;
-      }
-      ensureFileBodyMounted(section, file);
-      requestAnimationFrame(attempt);
+    if (!loc.in_session || storyActive() || !pierreView || !pierreViewActive()) return Promise.resolve(false);
+    const file = getFileByPath(loc.path);
+    if (!file) return Promise.resolve(false);
+    return pierreView.ensureLoaded(loc.path).then(function () {
+      if (!pierreAnchorTest(file)({ end_line: loc.line, side: '' })) return false;
+      if (file.collapsed) pierreView.setCollapsed(file, false);
+      ignoreTreeObserverUntil = Date.now() + 400;
+      updateTreeActive(loc.path);
+      return pierreView.scrollToLine(loc.path, loc.line, '', 'center').then(function () {
+        whenMounted(function () { return lspNewSideLineEl(loc.path, loc.line); }, function (el) {
+          // Shadow-DOM rows can't be reached by page CSS, so flash inline.
+          const bg = getComputedStyle(el).getPropertyValue('--crit-comment-ref-flash-bg').trim();
+          if (bg) el.animate([{ backgroundColor: bg }, { backgroundColor: bg, offset: 0.4 }, { backgroundColor: 'transparent' }], { duration: 1600, easing: 'ease-out' });
+        });
+        return true;
+      });
     });
   }
 
-  // revealDiffLine scrolls a new-side line into view, expanding the collapsed
-  // gap that contains it first (same merge logic as the spacer click handler).
-  // Returns true when the line is now visible.
-  function revealDiffLine(file, path, line) {
-    const hunks = file.diffHunks || [];
-    if (window.crit.lsp.findHunkForLine(hunks, line) === -1) {
-      const gap = window.crit.lsp.findGapForLine(hunks, line);
-      if (!gap || !file.content) return false;
-      expandAll(file, gap.prevIdx, gap.nextIdx); // re-renders the file section
-    }
-    const el = findDiffLineEl(path, line);
-    if (!el) return false;
-    // 'instant': the page has CSS scroll-behavior: smooth, and a smooth
-    // animation over a long jump gets cancelled by lazy-mount layout shifts.
-    el.scrollIntoView({ block: 'center', behavior: 'instant' });
-    el.classList.add('lsp-jump-flash');
-    el.addEventListener('animationend', function onEnd() {
-      el.classList.remove('lsp-jump-flash');
-      el.removeEventListener('animationend', onEnd);
-    });
-    return true;
-  }
-
-  // findDiffLineEl locates the rendered new-side diff line for path:line.
-  // Covers both unified (.diff-line) and split (.diff-split-side) views.
-  function findDiffLineEl(path, line) {
-    const section = document.getElementById('file-section-' + path);
-    if (!section) return null;
-    const candidates = section.querySelectorAll(
-      '.diff-line[data-diff-line-num="' + line + '"], .diff-split-side[data-diff-line-num="' + line + '"]');
-    for (let i = 0; i < candidates.length; i++) {
-      if (candidates[i].dataset.diffSide !== 'old' &&
-          candidates[i].dataset.diffFilePath === path) {
-        return candidates[i];
-      }
-    }
-    return null;
-  }
-
-  // SVG icon paths for expand controls (GitHub-style)
-  const ICON_EXPAND_DOWN = '<svg viewBox="0 0 16 16" fill="currentColor"><path d="M8 10.5a.75.75 0 0 1-.53-.22l-3.5-3.5a.75.75 0 0 1 1.06-1.06L8 8.69l2.97-2.97a.75.75 0 1 1 1.06 1.06l-3.5 3.5a.75.75 0 0 1-.53.22z"/></svg>';
-  const ICON_EXPAND_UP = '<svg viewBox="0 0 16 16" fill="currentColor"><path d="M8 5.5a.75.75 0 0 1 .53.22l3.5 3.5a.75.75 0 0 1-1.06 1.06L8 7.31 5.03 10.28a.75.75 0 0 1-1.06-1.06l3.5-3.5A.75.75 0 0 1 8 5.5z"/></svg>';
-  const ICON_EXPAND_ALL = '<svg viewBox="0 0 16 16" fill="currentColor"><path d="M8.177 14.323l2.896-2.896a.25.25 0 0 0-.177-.427H8.75V9.25a.75.75 0 0 0-1.5 0V11H5.104a.25.25 0 0 0-.177.427l2.896 2.896a.25.25 0 0 0 .354 0zM7.823 1.677L4.927 4.573a.25.25 0 0 0 .177.427H7.25V6.75a.75.75 0 0 0 1.5 0V5h2.146a.25.25 0 0 0 .177-.427L8.177 1.677a.25.25 0 0 0-.354 0z"/></svg>';
-
-  // Helper: create a single expand button element
-  function createExpandBtn(iconHtml, ariaLabel, handler) {
-    const btn = document.createElement('button');
-    btn.className = 'expand-btn';
-    btn.setAttribute('aria-label', ariaLabel);
-    btn.innerHTML = iconHtml;
-    btn.addEventListener('click', function(e) {
-      e.stopPropagation();
-      handler();
-    });
-    return btn;
-  }
-
-  // Helper: build the spacer DOM structure with gutter + hunk text
-  function buildSpacerElement(className, hunkHeaderText, buttons) {
-    const spacer = document.createElement('div');
-    spacer.className = className;
-
-    const gutter = document.createElement('div');
-    gutter.className = 'expand-gutter';
-    for (let i = 0; i < buttons.length; i++) {
-      gutter.appendChild(buttons[i]);
-    }
-    spacer.appendChild(gutter);
-
-    const text = document.createElement('span');
-    text.className = 'spacer-hunk-text';
-    text.textContent = hunkHeaderText || '';
-    spacer.appendChild(text);
-
-    return spacer;
-  }
-
-  // Helper: render hunk spacer with incremental expansion (GitHub-style)
-  // prevIdx/nextIdx are indices into file.diffHunks
-  // Returns spacer element (embeds the next hunk's header text) or null
-  function renderDiffSpacer(prevHunk, nextHunk, file, prevIdx, nextIdx) {
-    const prevNewEnd = prevHunk.NewStart + prevHunk.NewCount;
-    const gap = nextHunk.NewStart - prevNewEnd;
-    if (gap <= 0) return null;
-
-    const buttons = [];
-
-    if (gap <= EXPAND_STEP) {
-      // Small gap: single bidirectional button expands all
-      buttons.push(createExpandBtn(ICON_EXPAND_ALL, 'Expand all ' + gap + ' lines', function() {
-        expandAll(file, prevIdx, nextIdx);
-      }));
-    } else {
-      // Large gap: two stacked buttons — down, up (GitHub-style)
-      buttons.push(createExpandBtn(ICON_EXPAND_DOWN, 'Expand ' + EXPAND_STEP + ' lines down', function() {
-        expandDown(file, prevIdx, EXPAND_STEP);
-      }));
-      buttons.push(createExpandBtn(ICON_EXPAND_UP, 'Expand ' + EXPAND_STEP + ' lines up', function() {
-        expandUp(file, nextIdx, EXPAND_STEP);
-      }));
-    }
-
-    return buildSpacerElement('diff-spacer', nextHunk.Header || '', buttons);
-  }
-
-  // Helper: render leading spacer (before first hunk when it doesn't start at line 1)
-  // Returns the spacer element (includes the first hunk's header text)
-  function renderLeadingSpacer(firstHunk, file) {
-    // Only show if the first hunk doesn't start at line 1
-    if (firstHunk.NewStart <= 1 && firstHunk.OldStart <= 1) return null;
-    // For pure insertion (OldCount===0) or pure deletion (NewCount===0), git uses
-    // position-after semantics for the zero-count side — ignore it for gap calculation.
-    const newGap = firstHunk.NewCount > 0 ? firstHunk.NewStart - 1 : Infinity;
-    const oldGap = firstHunk.OldCount > 0 ? firstHunk.OldStart - 1 : Infinity;
-    const gap = Math.min(newGap, oldGap);
-    if (gap <= 0 || gap === Infinity) return null;
-
-    const expandCount = Math.min(gap, EXPAND_STEP);
-
-    const buttons = [];
-    buttons.push(createExpandBtn(ICON_EXPAND_UP, 'Expand ' + expandCount + ' lines above', function() {
-      if (!file.content) return;
-      const contentLines = file.content.split('\n');
-      const hunks = file.diffHunks;
-      const hunk = hunks[0];
-
-      // Expand from the bottom of the gap upward (closest to the hunk first)
-      const startNewLine = hunk.NewCount > 0 ? hunk.NewStart - expandCount : hunk.NewStart;
-      const startOldLine = hunk.OldCount > 0 ? hunk.OldStart - expandCount : hunk.OldStart;
-      const contextLines = [];
-      for (let i = 0; i < expandCount; i++) {
-        const newLineNum = startNewLine + i;
-        const oldLineNum = startOldLine + i;
-        const text = newLineNum > 0 && newLineNum <= contentLines.length ? contentLines[newLineNum - 1] : '';
-        contextLines.push({ Type: 'context', Content: text, OldNum: oldLineNum, NewNum: newLineNum });
-      }
-
-      hunk.Lines = contextLines.concat(hunk.Lines);
-      hunk.OldStart = startOldLine;
-      hunk.NewStart = startNewLine;
-      hunk.OldCount += expandCount;
-      hunk.NewCount += expandCount;
-      hunk.Header = buildHunkHeader(hunk.OldStart, hunk.OldCount, hunk.NewStart, hunk.NewCount, hunk.Header);
-      renderFileByPath(file.path);
-    }));
-
-    return buildSpacerElement('diff-spacer diff-spacer-leading', firstHunk.Header || '', buttons);
-  }
-
-  // Helper: render trailing spacer (after last hunk when it doesn't reach EOF)
-  function renderTrailingSpacer(lastHunk, file) {
-    if (!file.content) return null;
-    const contentLines = file.content.split('\n');
-    let totalNewLines = contentLines.length;
-    if (totalNewLines > 0 && contentLines[totalNewLines - 1] === '') totalNewLines--;
-
-    const lastNewEnd = lastHunk.NewStart + lastHunk.NewCount;
-    const gap = totalNewLines - lastNewEnd + 1;
-    if (gap <= 0) return null;
-
-    const expandCount = Math.min(gap, EXPAND_STEP);
-
-    const buttons = [];
-    buttons.push(createExpandBtn(ICON_EXPAND_DOWN, 'Expand ' + expandCount + ' lines below', function() {
-      if (!file.content) return;
-      const lines = file.content.split('\n');
-      let totalLines = lines.length;
-      if (totalLines > 0 && lines[totalLines - 1] === '') totalLines--;
-      const hunks = file.diffHunks;
-      const hunk = hunks[hunks.length - 1];
-
-      const hunkNewEnd = hunk.NewStart + hunk.NewCount;
-      const hunkOldEnd = hunk.OldStart + hunk.OldCount;
-      const remaining = totalLines - hunkNewEnd + 1;
-      const count = Math.min(remaining, EXPAND_STEP);
-
-      const contextLines = [];
-      for (let i = 0; i < count; i++) {
-        const newLineNum = hunkNewEnd + i;
-        const oldLineNum = hunkOldEnd + i;
-        const text = newLineNum <= lines.length ? lines[newLineNum - 1] : '';
-        contextLines.push({ Type: 'context', Content: text, OldNum: oldLineNum, NewNum: newLineNum });
-      }
-
-      hunk.Lines = hunk.Lines.concat(contextLines);
-      hunk.OldCount += count;
-      hunk.NewCount += count;
-      hunk.Header = buildHunkHeader(hunk.OldStart, hunk.OldCount, hunk.NewStart, hunk.NewCount, hunk.Header);
-      renderFileByPath(file.path);
-    }));
-
-    return buildSpacerElement('diff-spacer diff-spacer-trailing', '', buttons);
-  }
-
-  // Helper: render hunk header
-  function renderDiffHunkHeader(hunk) {
-    const hunkHeader = document.createElement('div');
-    hunkHeader.className = 'diff-hunk-header';
-    hunkHeader.innerHTML = '<div class="hunk-gutter"></div><span class="hunk-text">' + escapeHtml(hunk.Header) + '</span>';
-    return hunkHeader;
-  }
-
-  // Helper: append comments for a given line number and side
-  function appendDiffComments(container, filePath, lineNum, side, commentsMap) {
-    const key = lineNum + ':' + (side || '');
-    const lineComments = commentsMap[key] || [];
-    for (const comment of lineComments) {
-      const el = comment.resolved
-        ? createResolvedElement(comment, filePath)
-        : createCommentElement(comment, filePath);
-      if (side === 'old') el.classList.add('diff-comment-left');
-      else el.classList.add('diff-comment-right');
-      container.appendChild(el);
-    }
-  }
-
-  // Helper: append comment form if it targets this line and side
-  function appendDiffForm(container, filePath, lineNum, side) {
-    const fileForms = getFormsForFile(filePath);
-    for (let fi = 0; fi < fileForms.length; fi++) {
-      const form = fileForms[fi];
-      const formSide = form.side || '';
-      if (!form.editingId && form.endLine === lineNum && formSide === (side || '')) {
-        const el = createCommentForm(form);
-        if (formSide === 'old') el.classList.add('diff-comment-left');
-        else el.classList.add('diff-comment-right');
-        container.appendChild(el);
-      }
-    }
-  }
-
-  // Helper: render comments whose line keys don't appear in any diff hunk.
-  // These are "outdated" — the comment exists but the line is gone from the current diff.
-  function appendOutdatedDiffComments(container, file, commentsMap, hunks) {
-    // Build set of all end_line:side keys present in the diff hunks
-    const renderedKeys = new Set();
-    for (const hunk of hunks) {
-      for (const line of hunk.Lines) {
-        if (line.Type === 'del' && line.OldNum) {
-          renderedKeys.add(line.OldNum + ':old');
-        }
-        if (line.Type === 'add' && line.NewNum) {
-          renderedKeys.add(line.NewNum + ':');
-        }
-        if (line.Type === 'context') {
-          if (line.OldNum) renderedKeys.add(line.OldNum + ':old');
-          if (line.NewNum) renderedKeys.add(line.NewNum + ':');
-        }
-      }
-    }
-
-    // Collect comments whose keys were not rendered
-    const outdatedComments = [];
-    for (const key of Object.keys(commentsMap)) {
-      if (!renderedKeys.has(key)) {
-        for (const comment of commentsMap[key]) {
-          if (comment.scope !== 'file') {
-            outdatedComments.push(comment);
-          }
-        }
-      }
-    }
-
-    if (outdatedComments.length === 0) return;
-
-    // Render outdated comments section at the bottom of the diff
-    const section = document.createElement('div');
-    section.className = 'outdated-diff-comments';
-
-    for (const comment of outdatedComments) {
-      const el = comment.resolved
-        ? createResolvedElement(comment, file.path)
-        : createCommentElement(comment, file.path);
-      el.classList.add('outdated-comment');
-      const headerLeft = el.querySelector('.comment-header-left');
-      if (headerLeft) {
-        const badge = document.createElement('span');
-        badge.className = 'outdated-badge';
-        badge.textContent = 'Outdated';
-        headerLeft.appendChild(badge);
-      }
-      section.appendChild(el);
-    }
-
-    container.appendChild(section);
+  // lspNewSideLineEl finds the rendered new-side row for path:line inside the
+  // file's Pierre shadow root (unified rows and the split additions column).
+  function lspNewSideLineEl(path, line) {
+    const host = document.querySelector('#filesContainer diffs-container[data-crit-path="' + CSS.escape(path) + '"]');
+    const root = host && host.shadowRoot;
+    return root && root.querySelector('code:not([data-deletions]) [data-content] > [data-line="' + line + '"]:not([data-line-type="change-deletion"])');
   }
 
   // ===== Unified diff (interleaved lines, single pane) =====
@@ -4057,348 +3775,6 @@
     }
   }
 
-  function renderDiffUnified(file) {
-    const container = document.createElement('div');
-    container.className = 'diff-container unified';
-    attachDiffTouchHandler(container);
-    attachDiffMouseHandler(container);
-
-    expandHunksForComments(file);
-
-    const hunks = file.diffHunks || [];
-    if (hunks.length === 0) {
-      container.innerHTML = '<div class="diff-no-changes">No changes</div>';
-      return container;
-    }
-
-    autoExpandSmallGaps(file);
-
-    const { diffCommentsMap: commentsMap } = buildCommentIndices(file.comments);
-    const commentVisualSet = buildUnifiedCommentVisualSet(hunks, file.comments);
-    let visualIdx = 0; // sequential index for unified drag (old/new nums are different spaces)
-
-    // Leading spacer before first hunk (includes hunk header text)
-    const leadingSpacer = renderLeadingSpacer(hunks[0], file);
-    if (leadingSpacer) container.appendChild(leadingSpacer);
-
-    for (let hi = 0; hi < hunks.length; hi++) {
-      const hunk = hunks[hi];
-      let spacerRendered = false;
-
-      if (hi > 0) {
-        const spacer = renderDiffSpacer(hunks[hi - 1], hunk, file, hi - 1, hi);
-        if (spacer) {
-          container.appendChild(spacer);
-          spacerRendered = true;
-        }
-      }
-
-      // Skip standalone hunk header when:
-      // - a spacer (which embeds the header) was rendered, or
-      // - the leading spacer covers the first hunk, or
-      // - this hunk is contiguous with the previous one (e.g. bridge hunks from expand)
-      const contiguous = hi > 0 && (hunks[hi - 1].NewStart + hunks[hi - 1].NewCount) >= hunk.NewStart;
-      if (!spacerRendered && !(hi === 0 && leadingSpacer) && !contiguous) {
-        container.appendChild(renderDiffHunkHeader(hunk));
-      }
-
-      const wordDiffMap = buildHunkWordDiffs(hunk);
-
-      for (let li = 0; li < hunk.Lines.length; li++) {
-        const line = hunk.Lines[li];
-        const lineEl = document.createElement('div');
-        lineEl.className = 'diff-line';
-        if (line.Type === 'add') lineEl.classList.add('addition');
-        if (line.Type === 'del') lineEl.classList.add('deletion');
-        lineEl.dataset.diffVisualIdx = visualIdx;
-
-        const commentLineNum = line.Type === 'del' ? line.OldNum : line.NewNum;
-        const lineSide = line.Type === 'del' ? 'old' : '';
-        if (commentVisualSet.has(visualIdx)) lineEl.classList.add('has-comment');
-
-        // Tag for drag detection and selection highlighting
-        if (commentLineNum) {
-          tagDiffLine(lineEl, file.path, commentLineNum, lineSide);
-          if (activeFilePath === file.path) {
-            const inCurrentDrag = diffDragState && unifiedVisualStart !== null && unifiedVisualEnd !== null &&
-                visualIdx >= unifiedVisualStart && visualIdx <= unifiedVisualEnd;
-            const formSide = activeForms.length > 0 ? (activeForms[activeForms.length - 1].side || '') : '';
-            // Match against the line's number in the form's space (OldNum for old-side, NewNum otherwise)
-            // so context lines participate in old-side range selections.
-            const relevantNum = formSide === 'old' ? line.OldNum : line.NewNum;
-            const inCurrentForm = !diffDragState && selectionStart !== null && selectionEnd !== null &&
-                relevantNum > 0 && relevantNum >= selectionStart && relevantNum <= selectionEnd;
-            const inCurrentSelUnified = inCurrentDrag || inCurrentForm;
-            const hasFormUnified = getFormsForFile(file.path).some(function(f) {
-              const fSide = f.side || '';
-              const fNum = fSide === 'old' ? line.OldNum : line.NewNum;
-              return !f.editingId && fNum > 0 && fNum >= f.startLine && fNum <= f.endLine;
-            });
-            if (inCurrentSelUnified) { lineEl.classList.add('selected'); }
-            if (hasFormUnified && !inCurrentSelUnified) { lineEl.classList.add('form-selected'); }
-          }
-        }
-
-        const gutter = document.createElement('div');
-        gutter.className = 'diff-gutter';
-
-        const oldNum = document.createElement('div');
-        oldNum.className = 'diff-gutter-num';
-        oldNum.textContent = line.OldNum || '';
-
-        const newNum = document.createElement('div');
-        newNum.className = 'diff-gutter-num';
-        newNum.textContent = line.NewNum || '';
-
-        gutter.appendChild(oldNum);
-        gutter.appendChild(newNum);
-
-        const commentGutter = makeDiffCommentGutter(file.path, commentLineNum, lineSide, visualIdx);
-
-        const sign = document.createElement('div');
-        sign.className = 'diff-gutter-sign';
-        sign.textContent = line.Type === 'add' ? '+' : line.Type === 'del' ? '-' : '';
-
-        const contentEl = document.createElement('div');
-        contentEl.className = 'diff-content';
-        const hlLine = highlightDiffLine(line.Content, line.Type === 'del' ? line.OldNum : line.NewNum, line.Type === 'del' ? 'old' : '', file.highlightCache, file.lang);
-        const wdInfo = wordDiffMap.get(li);
-        contentEl.innerHTML = wdInfo ? applyWordDiffToHtml(hlLine, wdInfo.ranges, wdInfo.cssClass) : hlLine;
-
-        lineEl.appendChild(gutter);
-        lineEl.appendChild(commentGutter);
-        lineEl.appendChild(sign);
-        lineEl.appendChild(contentEl);
-        container.appendChild(lineEl);
-
-        appendDiffComments(container, file.path, commentLineNum, lineSide, commentsMap);
-        appendDiffForm(container, file.path, commentLineNum, lineSide);
-        visualIdx++;
-      }
-    }
-
-    // Trailing spacer after last hunk
-    const trailingSpacerUnified = renderTrailingSpacer(hunks[hunks.length - 1], file);
-    if (trailingSpacerUnified) container.appendChild(trailingSpacerUnified);
-
-    appendOutdatedDiffComments(container, file, commentsMap, hunks);
-
-    return container;
-  }
-
-  // ===== Split diff (side-by-side: old on left, new on right) =====
-  function renderDiffSplit(file) {
-    const container = document.createElement('div');
-    container.className = 'diff-container split';
-    attachDiffTouchHandler(container);
-    attachDiffMouseHandler(container);
-
-    expandHunksForComments(file);
-
-    const hunks = file.diffHunks || [];
-    if (hunks.length === 0) {
-      container.innerHTML = '<div class="diff-no-changes">No changes</div>';
-      return container;
-    }
-
-    autoExpandSmallGaps(file);
-
-    const { diffCommentsMap: commentsMap, rangeSet: commentRangeSet } = buildCommentIndices(file.comments);
-
-    // Leading spacer before first hunk (includes hunk header text)
-    const leadingSpacerSplit = renderLeadingSpacer(hunks[0], file);
-    if (leadingSpacerSplit) container.appendChild(leadingSpacerSplit);
-
-    for (let hi = 0; hi < hunks.length; hi++) {
-      const hunk = hunks[hi];
-      let spacerRenderedSplit = false;
-
-      if (hi > 0) {
-        const spacer = renderDiffSpacer(hunks[hi - 1], hunk, file, hi - 1, hi);
-        if (spacer) {
-          container.appendChild(spacer);
-          spacerRenderedSplit = true;
-        }
-      }
-
-      // Skip standalone hunk header when:
-      // - a spacer (which embeds the header) was rendered, or
-      // - the leading spacer covers the first hunk, or
-      // - this hunk is contiguous with the previous one (e.g. bridge hunks from expand)
-      const contiguousSplit = hi > 0 && (hunks[hi - 1].NewStart + hunks[hi - 1].NewCount) >= hunk.NewStart;
-      if (!spacerRenderedSplit && !(hi === 0 && leadingSpacerSplit) && !contiguousSplit) {
-        container.appendChild(renderDiffHunkHeader(hunk));
-      }
-
-      // Group hunk lines into segments: runs of context, or runs of del+add (change pairs)
-      const segments = [];
-      let i = 0;
-      const lines = hunk.Lines;
-      while (i < lines.length) {
-        if (lines[i].Type === 'context') {
-          segments.push({ type: 'context', lines: [lines[i]] });
-          i++;
-        } else {
-          // Collect consecutive dels then adds
-          const dels = [];
-          const adds = [];
-          while (i < lines.length && lines[i].Type === 'del') { dels.push(lines[i]); i++; }
-          while (i < lines.length && lines[i].Type === 'add') { adds.push(lines[i]); i++; }
-          segments.push({ type: 'change', dels: dels, adds: adds });
-        }
-      }
-
-      for (const seg of segments) {
-        if (seg.type === 'context') {
-          const line = seg.lines[0];
-          const row = makeSplitRow(
-            { num: line.OldNum, content: line.Content, type: 'context' },
-            { num: line.NewNum, content: line.Content, type: 'context' },
-            file, commentRangeSet
-          );
-          container.appendChild(row.el);
-          // Context lines: form appears where clicked (left or right),
-          // but submitted comments always render on the right, like GitHub
-          const ctxComments = [
-            ...(commentsMap[line.OldNum + ':old'] || []),
-            ...(commentsMap[line.NewNum + ':'] || [])
-          ];
-          for (let ci = 0; ci < ctxComments.length; ci++) {
-            const el = ctxComments[ci].resolved
-              ? createResolvedElement(ctxComments[ci], file.path)
-              : createCommentElement(ctxComments[ci], file.path);
-            el.classList.add('diff-comment-right');
-            container.appendChild(el);
-          }
-          appendDiffForm(container, file.path, line.OldNum, 'old');
-          appendDiffForm(container, file.path, line.NewNum, '');
-        } else {
-          // Positional alignment (GitHub-style): del[i] beside add[i], surplus single-sided.
-          const splitRows = buildSplitChangeRows(seg.dels, seg.adds, wordDiff);
-
-          for (let j = 0; j < splitRows.length; j++) {
-            const sr = splitRows[j];
-            const del = sr.del;
-            const add = sr.add;
-            const wd = sr.wd;
-            const row = makeSplitRow(
-              del ? { num: del.OldNum, content: del.Content, type: 'del', wordRanges: wd ? wd.oldRanges : null } : null,
-              add ? { num: add.NewNum, content: add.Content, type: 'add', wordRanges: wd ? wd.newRanges : null } : null,
-              file, commentRangeSet
-            );
-            container.appendChild(row.el);
-            // Comments for both sides (different keys)
-            if (del) appendDiffComments(container, file.path, del.OldNum, 'old', commentsMap);
-            if (add) appendDiffComments(container, file.path, add.NewNum, '', commentsMap);
-            // Form: render for whichever side was clicked
-            if (del) appendDiffForm(container, file.path, del.OldNum, 'old');
-            if (add) appendDiffForm(container, file.path, add.NewNum, '');
-          }
-        }
-      }
-    }
-
-    // Trailing spacer after last hunk
-    const trailingSpacerSplit = renderTrailingSpacer(hunks[hunks.length - 1], file);
-    if (trailingSpacerSplit) container.appendChild(trailingSpacerSplit);
-
-    appendOutdatedDiffComments(container, file, commentsMap, hunks);
-
-    return container;
-  }
-
-  // Build one split row: left (old) side + right (new) side
-  // left/right: { num, content, type } or null for empty
-  function makeSplitRow(left, right, file, commentRangeSet) {
-    const row = document.createElement('div');
-    row.className = 'diff-split-row';
-
-    // Left side
-    const leftEl = document.createElement('div');
-    leftEl.className = 'diff-split-side left';
-    if (left && left.type === 'del') leftEl.classList.add('deletion');
-
-    const leftNum = document.createElement('div');
-    leftNum.className = 'diff-gutter-num';
-    leftNum.textContent = left ? (left.num || '') : '';
-
-    let leftCommentGutter;
-    if (left && left.num) {
-      leftCommentGutter = makeDiffCommentGutter(file.path, left.num, 'old');
-      tagDiffLine(leftEl, file.path, left.num, 'old', row);
-      if (commentRangeSet.has(left.num + ':old')) leftEl.classList.add('has-comment');
-      const selSide = diffDragState ? diffDragState.side : (activeForms.length > 0 ? activeForms[activeForms.length - 1].side : null);
-      const inCurrentSelLeft = activeFilePath === file.path && selectionStart !== null && selectionEnd !== null &&
-          left.num >= selectionStart && left.num <= selectionEnd && selSide === 'old';
-      const hasFormLeft = getFormsForFile(file.path).some(function(f) {
-        return !f.editingId && left.num >= f.startLine && left.num <= f.endLine && (f.side || '') === 'old';
-      });
-      if (inCurrentSelLeft) { leftEl.classList.add('selected'); }
-      if (hasFormLeft && !inCurrentSelLeft) { leftEl.classList.add('form-selected'); }
-    } else {
-      leftCommentGutter = makeDiffCommentGutter(file.path, 0, '');
-    }
-
-    const leftContent = document.createElement('div');
-    leftContent.className = 'diff-content';
-    if (left) {
-      const hlHtml = highlightDiffLine(left.content, left.num, 'old', file.highlightCache, file.lang);
-      leftContent.innerHTML = left.wordRanges ? applyWordDiffToHtml(hlHtml, left.wordRanges, 'diff-word-del') : hlHtml;
-    }
-    if (!left) leftEl.classList.add('empty');
-
-    leftEl.appendChild(leftNum);
-    leftEl.appendChild(leftCommentGutter);
-    leftEl.appendChild(leftContent);
-
-    // Right side
-    const rightEl = document.createElement('div');
-    rightEl.className = 'diff-split-side right';
-    if (right && right.type === 'add') rightEl.classList.add('addition');
-
-    const rightNum = document.createElement('div');
-    rightNum.className = 'diff-gutter-num';
-    rightNum.textContent = right ? (right.num || '') : '';
-
-    let rightCommentGutter;
-    if (right && right.num) {
-      if (right.type === 'add' || right.type === 'context') {
-        rightCommentGutter = makeDiffCommentGutter(file.path, right.num, '');
-      } else {
-        rightCommentGutter = makeDiffCommentGutter(file.path, 0, '');
-      }
-      tagDiffLine(rightEl, file.path, right.num, '', row);
-      if (commentRangeSet.has(right.num + ':')) rightEl.classList.add('has-comment');
-      const selSideR = diffDragState ? diffDragState.side : (activeForms.length > 0 ? activeForms[activeForms.length - 1].side : null);
-      const inCurrentSelRight = activeFilePath === file.path && selectionStart !== null && selectionEnd !== null &&
-          right.num >= selectionStart && right.num <= selectionEnd && (selSideR || '') === '';
-      const hasFormRight = getFormsForFile(file.path).some(function(f) {
-        return !f.editingId && right.num >= f.startLine && right.num <= f.endLine && (f.side || '') === '';
-      });
-      if (inCurrentSelRight) { rightEl.classList.add('selected'); }
-      if (hasFormRight && !inCurrentSelRight) { rightEl.classList.add('form-selected'); }
-    } else {
-      rightCommentGutter = makeDiffCommentGutter(file.path, 0, '');
-    }
-
-    const rightContent = document.createElement('div');
-    rightContent.className = 'diff-content';
-    if (right) {
-      const hlHtml = highlightDiffLine(right.content, right.num, right.type === 'del' ? 'old' : '', file.highlightCache, file.lang);
-      rightContent.innerHTML = right.wordRanges ? applyWordDiffToHtml(hlHtml, right.wordRanges, 'diff-word-add') : hlHtml;
-    }
-    if (!right) rightEl.classList.add('empty');
-
-    rightEl.appendChild(rightNum);
-    rightEl.appendChild(rightCommentGutter);
-    rightEl.appendChild(rightContent);
-
-    row.appendChild(leftEl);
-    row.appendChild(rightEl);
-
-    return { el: row };
-  }
-
   // ===== Comment Helpers =====
 
   // Single-pass builder that produces all three comment index structures:
@@ -4429,46 +3805,6 @@
     return { commentsMap: commentsMap, diffCommentsMap: diffCommentsMap, rangeSet: rangeSet };
   }
 
-  // For unified diff: build a Set of visual indices that should have has-comment.
-  // Anchor strictly to the comment's side so unrelated lines elsewhere in the
-  // hunk that happen to share a number on the opposite side are not included.
-  // Lines between the anchored start/end are highlighted regardless of type
-  // (so deletions within a multi-line range still get highlighted).
-  function buildUnifiedCommentVisualSet(hunks, comments) {
-    if (!comments.length) return new Set();
-    const lines = [];
-    for (const hunk of hunks) {
-      for (const line of hunk.Lines) {
-        lines.push({ type: line.Type, oldNum: line.OldNum, newNum: line.NewNum });
-      }
-    }
-    const set = new Set();
-    const hideResolved = isHideResolved();
-    for (const c of comments) {
-      if (c.scope === 'file') continue;
-      if (hideResolved && c.resolved) continue;
-      const side = c.side || '';
-      // Only lines that *belong* to the comment's side can anchor. For new-side
-      // comments that means add/context lines (with a real NewNum); for old-side
-      // it means del/context lines (with a real OldNum).
-      let startIdx = -1, endIdx = -1;
-      for (let i = 0; i < lines.length; i++) {
-        const ln = lines[i];
-        const num = side === 'old' ? ln.oldNum : ln.newNum;
-        const onSide = side === 'old'
-          ? (ln.type === 'del' || ln.type === 'context')
-          : (ln.type === 'add' || ln.type === 'context');
-        if (!onSide || !num) continue;
-        if (startIdx === -1 && num === c.start_line) startIdx = i;
-        if (num === c.end_line) endIdx = i;
-      }
-      if (startIdx !== -1 && endIdx !== -1) {
-        for (let i = startIdx; i <= endIdx; i++) set.add(i);
-      }
-    }
-    return set;
-  }
-
   function getCommentsForBlock(block, commentsMap) {
     const result = [];
     for (let ln = block.startLine; ln <= block.endLine; ln++) {
@@ -4477,183 +3813,35 @@
     return result;
   }
 
-  // ===== Visual Line Mode (vim-style) =====
-  // Anchors on the currently focused block; j/k extend the range; Esc clears it.
-  function enterVisualMode() {
-    if (!focusedElement) return false;
-    const navTarget = navFocusTargetFromElement(focusedElement);
-    const fp = focusedElement.dataset.filePath || focusedElement.dataset.diffFilePath ||
-      (navTarget && navTarget.filePath);
-    if (!fp) return false;
-
-    if (focusedElement.dataset.blockIndex !== undefined && focusedElement.dataset.startLine) {
-      const startLine = parseInt(focusedElement.dataset.startLine);
-      const endLine = parseInt(focusedElement.dataset.endLine);
-      visualMode = { kind: 'markdown', filePath: fp, anchorStartLine: startLine, anchorEndLine: endLine };
-      activeFilePath = fp;
-      selectionStart = startLine;
-      selectionEnd = endLine;
-      // Clear any stale unified-diff drag state so it can't bleed into render paths.
-      unifiedVisualStart = null;
-      unifiedVisualEnd = null;
-      document.body.classList.add('visual-mode');
-      refreshVisualSelectionVisuals(fp);
-      return true;
-    }
-    if (focusedElement.dataset.diffLineNum || focusedElement.classList.contains('diff-split-row')) {
-      // Split rows carry both sides on child .diff-split-side elements. Prefer
-      // right (new) side; fall back to left for deleted-only rows. Unified rows
-      // are single-side, so just read directly.
-      let lineNum, side;
-      if (focusedElement.classList.contains('diff-split-row')) {
-        const right = focusedElement.querySelector('.diff-split-side.right:not(.empty)');
-        if (right && right.dataset.diffLineNum) {
-          lineNum = parseInt(right.dataset.diffLineNum);
-          side = '';
-        } else {
-          const left = focusedElement.querySelector('.diff-split-side.left:not(.empty)');
-          if (!left || !left.dataset.diffLineNum) return false;
-          lineNum = parseInt(left.dataset.diffLineNum);
-          side = 'old';
-        }
-      } else {
-        lineNum = parseInt(focusedElement.dataset.diffLineNum);
-        side = focusedElement.dataset.diffSide || '';
-      }
-      visualMode = { kind: 'diff', filePath: fp, anchorStartLine: lineNum, anchorEndLine: lineNum, anchorSide: side };
-      activeFilePath = fp;
-      selectionStart = lineNum;
-      selectionEnd = lineNum;
-      document.body.classList.add('visual-mode');
-      refreshVisualSelectionVisuals(fp);
-      return true;
-    }
-    return false;
-  }
-
-  function exitVisualMode(clearSelection) {
-    if (!visualMode) return;
-    const fp = visualMode.filePath;
-    visualMode = null;
-    document.body.classList.remove('visual-mode');
-    if (clearSelection) {
-      selectionStart = null;
-      selectionEnd = null;
-      unifiedVisualStart = null;
-      unifiedVisualEnd = null;
-      activeFilePath = null;
-      if (fp) refreshVisualSelectionVisuals(fp);
-    }
-  }
-
-  // After j/k moves focus, extend the visual selection from the anchor to the new focus.
-  function extendVisualSelection() {
-    if (!visualMode || !focusedElement) return;
-    const navTarget = navFocusTargetFromElement(focusedElement);
-    const fp = visualMode.kind === 'markdown'
-      ? focusedElement.dataset.filePath
-      : (focusedElement.dataset.diffFilePath || (navTarget && navTarget.filePath));
-    if (fp !== visualMode.filePath) {
-      // Crossed file boundary — exit visual mode (focus already moved by j/k).
-      exitVisualMode(true);
-      return;
-    }
-    if (visualMode.kind === 'markdown') {
-      if (focusedElement.dataset.blockIndex === undefined) return;
-      const sLine = parseInt(focusedElement.dataset.startLine);
-      const eLine = parseInt(focusedElement.dataset.endLine);
-      selectionStart = Math.min(visualMode.anchorStartLine, sLine);
-      selectionEnd = Math.max(visualMode.anchorEndLine, eLine);
-    } else {
-      // Find the line number on the anchor side. Split rows carry both sides
-      // on child .diff-split-side elements, so query them directly.
-      // Rows with no line on the anchor side (e.g. a deleted-only row when
-      // we anchored on the right) are skipped silently — selection stays put,
-      // visual mode stays active, focus continues moving with j/k.
-      let ln = null;
-      if (focusedElement.classList.contains('diff-split-row')) {
-        const sideSel = visualMode.anchorSide === 'old'
-          ? '.diff-split-side.left:not(.empty)'
-          : '.diff-split-side.right:not(.empty)';
-        const sideEl = focusedElement.querySelector(sideSel);
-        if (sideEl && sideEl.dataset.diffLineNum) {
-          ln = parseInt(sideEl.dataset.diffLineNum);
-        }
-      } else if (focusedElement.dataset.diffLineNum) {
-        // Unified mode — single-side per element, must match anchor.
-        const side = focusedElement.dataset.diffSide || '';
-        if (side !== visualMode.anchorSide) return;
-        ln = parseInt(focusedElement.dataset.diffLineNum);
-      }
-      if (ln === null) return;
-      selectionStart = Math.min(visualMode.anchorStartLine, ln);
-      selectionEnd = Math.max(visualMode.anchorEndLine, ln);
-    }
-    // Update .selected classes incrementally rather than re-rendering the whole
-    // file — re-rendering invalidates the focusedElement reference and trips
-    // the j/k stale-ref recovery (which can mis-resolve when blockIndex values
-    // collide across files).
-    refreshVisualSelectionVisuals(visualMode.filePath);
-  }
-
-  function refreshVisualSelectionVisuals(filePath) {
-    const section = document.getElementById('file-section-' + filePath);
-    if (!section) return;
-    const blocks = section.querySelectorAll('.line-block.kb-nav[data-file-path="' + filePath + '"]');
-    for (let i = 0; i < blocks.length; i++) {
-      const lb = blocks[i];
-      const sLine = parseInt(lb.dataset.startLine);
-      const eLine = parseInt(lb.dataset.endLine);
-      const inSel = selectionStart !== null && selectionEnd !== null
-        && sLine >= selectionStart && eLine <= selectionEnd;
-      lb.classList.toggle('selected', inSel);
-    }
-    // Split-mode diff sides: each side has its own line numbers + side tag.
-    // .selected only applies on the anchor-matching side (matches the render
-    // path in makeSplitRow, lines 3730 / 3772).
-    const splitSides = section.querySelectorAll('.diff-split-side[data-diff-file-path="' + filePath + '"]');
-    const anchorSide = visualMode && visualMode.kind === 'diff' ? visualMode.anchorSide : null;
-    for (let i = 0; i < splitSides.length; i++) {
-      const sEl = splitSides[i];
-      if (sEl.classList.contains('empty') || !sEl.dataset.diffLineNum) {
-        sEl.classList.toggle('selected', false);
-        continue;
-      }
-      const ln = parseInt(sEl.dataset.diffLineNum);
-      const side = sEl.dataset.diffSide || '';
-      const sideMatches = anchorSide === null || side === anchorSide;
-      const inSel = sideMatches && selectionStart !== null && selectionEnd !== null
-        && ln >= selectionStart && ln <= selectionEnd;
-      sEl.classList.toggle('selected', inSel);
-    }
-    // Unified-mode diff lines: single-side per element, side matches anchor.
-    const unifiedLines = section.querySelectorAll('.diff-container.unified .diff-line[data-diff-file-path="' + filePath + '"]');
-    for (let i = 0; i < unifiedLines.length; i++) {
-      const ul = unifiedLines[i];
-      if (!ul.dataset.diffLineNum) continue;
-      const ln = parseInt(ul.dataset.diffLineNum);
-      const side = ul.dataset.diffSide || '';
-      const sideMatches = anchorSide === null || side === anchorSide;
-      const inSel = sideMatches && selectionStart !== null && selectionEnd !== null
-        && ln >= selectionStart && ln <= selectionEnd;
-      ul.classList.toggle('selected', inSel);
-    }
-  }
-
   // ===== Gutter Drag Selection =====
   let dragState = null;
 
-  function handleGutterMouseDown(e) {
-    e.preventDefault();
-    const gutter = e.currentTarget;
+  // Desktop mouse path for document/markdown gutters, delegated: a single
+  // mousedown on the file container instead of one listener per
+  // .line-comment-gutter. A 10k-line markdown file renders ~10k gutters and
+  // the per-gutter approach stalled the main thread on mount — the same bug
+  // class as #657 (fixed for diff buttons via attachDiffMouseHandler).
+  // One delegated handler is O(1) regardless of file size.
+  function attachDocGutterMouseHandler(container) {
+    container.addEventListener('mousedown', function(e) {
+      const gutter = e.target.closest('.line-comment-gutter');
+      if (!gutter || !container.contains(gutter)) return;
+      // Read-only gutters never had a listener; they carry no line dataset.
+      if (gutter.classList.contains('diff-no-comment')) return;
+      e.preventDefault();
+      beginDocGutterDrag(gutter, e.shiftKey);
+    });
+  }
+
+  function beginDocGutterDrag(gutter, shiftKey) {
     const startLine = parseInt(gutter.dataset.startLine);
     const endLine = parseInt(gutter.dataset.endLine);
     const filePath = gutter.dataset.filePath;
-    const blockEl = gutter.closest('.line-block') || gutter.closest('.diff-split-side') || gutter.parentElement;
+    const blockEl = gutter.closest('.line-block') || gutter.parentElement;
     const blockIndex = parseInt(blockEl.dataset.blockIndex);
 
     // Shift+click: extend selection
-    if (e.shiftKey && selectionStart !== null && activeFilePath === filePath) {
+    if (shiftKey && selectionStart !== null && activeFilePath === filePath) {
       const rangeStart = Math.min(selectionStart, startLine);
       const rangeEnd = Math.max(selectionEnd, endLine);
       const file = getFileByPath(filePath);
@@ -4703,86 +3891,7 @@
       // Update the comment gutter within this line block
       const gutter = lb.querySelector('.line-comment-gutter');
       if (gutter && dragState && dragState.filePath === filePath && selectionStart !== null) {
-        const isAnchorBlock = startLine <= dragState.anchorEndLine && endLine >= dragState.anchorStartLine;
-        const isCurrentBlock = startLine <= dragState.currentEndLine && endLine >= dragState.currentStartLine;
-        const gutterInRange = startLine >= selectionStart && endLine <= selectionEnd;
-        gutter.classList.toggle('drag-endpoint', isAnchorBlock || isCurrentBlock);
-        gutter.classList.toggle('drag-range', gutterInRange);
-        gutter.classList.toggle('drag-range-start', gutterInRange && startLine === selectionStart);
-        gutter.classList.toggle('drag-range-end', gutterInRange && endLine === selectionEnd);
-      }
-    }
-
-    // Diff line elements: toggle .selected on diff lines and drag-range on gutters
-    if (diffDragState && diffDragState.filePath === filePath) {
-      // Unified mode: toggle .selected on .diff-line elements
-      const unifiedLines = section.querySelectorAll('.diff-container.unified .diff-line[data-diff-visual-idx]');
-      for (let ui = 0; ui < unifiedLines.length; ui++) {
-        const uLine = unifiedLines[ui];
-        const uVisualIdx = parseInt(uLine.dataset.diffVisualIdx);
-        const uSelected = unifiedVisualStart !== null && unifiedVisualEnd !== null &&
-                        uVisualIdx >= unifiedVisualStart && uVisualIdx <= unifiedVisualEnd;
-        const uLineNum = parseInt(uLine.dataset.diffLineNum);
-        const uSide = uLine.dataset.diffSide || '';
-        const uHasForm = getFormsForFile(filePath).some(function(f) {
-          return !f.editingId && uLineNum >= f.startLine && uLineNum <= f.endLine && (f.side || '') === uSide;
-        });
-        uLine.classList.toggle('selected', uSelected);
-        uLine.classList.toggle('form-selected', uHasForm && !uSelected);
-      }
-
-      // Split mode: toggle .selected on .diff-split-side elements
-      const splitSides = section.querySelectorAll('.diff-container.split .diff-split-side[data-diff-line-num]');
-      for (let si = 0; si < splitSides.length; si++) {
-        const sSide = splitSides[si];
-        const sLineNum = parseInt(sSide.dataset.diffLineNum);
-        const sSideVal = sSide.dataset.diffSide || '';
-        const sSideMatch = diffDragState.side === sSideVal;
-        const sSelected = sSideMatch && selectionStart !== null && selectionEnd !== null &&
-                        sLineNum >= selectionStart && sLineNum <= selectionEnd;
-        const sHasForm = getFormsForFile(filePath).some(function(f) {
-          return !f.editingId && sLineNum >= f.startLine && sLineNum <= f.endLine && (f.side || '') === sSideVal;
-        });
-        sSide.classList.toggle('selected', sSelected);
-        sSide.classList.toggle('form-selected', sHasForm && !sSelected);
-      }
-    }
-
-    // Diff gutter elements: toggle drag-range classes
-    const diffGutters = section.querySelectorAll('.diff-comment-gutter');
-    for (let j = 0; j < diffGutters.length; j++) {
-      const col = diffGutters[j];
-      const btn = col.querySelector('.diff-comment-btn');
-      if (!btn) continue;
-      const lineNum = parseInt(btn.dataset.lineNum);
-      const side = btn.dataset.side || '';
-      const visualIdx = btn.dataset.visualIdx !== undefined ? parseInt(btn.dataset.visualIdx) : undefined;
-      if (!lineNum) continue;
-
-      const sideMatch = diffMode === 'split' ? (diffDragState && diffDragState.side === side) : true;
-      const isActive = diffDragState && diffDragState.filePath === filePath && sideMatch && selectionStart !== null && selectionEnd !== null;
-
-      if (isActive) {
-        let isAnchor, isCurrent, dgInRange, isRangeStart, isRangeEnd;
-        if (diffMode !== 'split' && visualIdx !== undefined && unifiedVisualStart !== null) {
-          isAnchor = visualIdx === diffDragState.anchorVisualIdx;
-          isCurrent = visualIdx === diffDragState.currentVisualIdx;
-          dgInRange = visualIdx >= unifiedVisualStart && visualIdx <= unifiedVisualEnd;
-          isRangeStart = visualIdx === unifiedVisualStart;
-          isRangeEnd = visualIdx === unifiedVisualEnd;
-        } else {
-          isAnchor = lineNum === diffDragState.anchorLine;
-          isCurrent = lineNum === diffDragState.currentLine;
-          dgInRange = lineNum >= selectionStart && lineNum <= selectionEnd;
-          isRangeStart = lineNum === selectionStart;
-          isRangeEnd = lineNum === selectionEnd;
-        }
-        col.classList.toggle('drag-endpoint', isAnchor || isCurrent);
-        col.classList.toggle('drag-range', dgInRange);
-        col.classList.toggle('drag-range-start', dgInRange && isRangeStart);
-        col.classList.toggle('drag-range-end', dgInRange && isRangeEnd);
-      } else {
-        col.classList.remove('drag-endpoint', 'drag-range', 'drag-range-start', 'drag-range-end');
+        gutter.classList.toggle('drag-endpoint', startLine <= selectionEnd && endLine >= selectionEnd);
       }
     }
   }
@@ -4858,47 +3967,10 @@
         startLine: parseInt(el.dataset.startLine),
         endLine: parseInt(el.dataset.endLine),
         blockIndex: el.dataset.blockIndex !== undefined ? parseInt(el.dataset.blockIndex) : null,
-        side: undefined,
       });
     });
 
-    document.querySelectorAll('[data-diff-line-num]').forEach(function(el) {
-      const ln = parseInt(el.dataset.diffLineNum);
-      if (!(ln > 0)) return;
-      if (el.closest('.comment-form-wrapper') || el.closest('.comment-card')) return;
-      if (!range.intersectsNode(el)) return;
-      candidates.push({
-        filePath: el.dataset.diffFilePath,
-        startLine: ln,
-        endLine: ln,
-        blockIndex: null,
-        side: el.dataset.diffSide || undefined,
-      });
-    });
-
-    if (candidates.length === 0) return null;
-
-    // All candidates must share filePath and side. If the selection straddles
-    // multiple files or diff sides, bail out rather than guess.
-    const filePath = candidates[0].filePath;
-    const side = candidates[0].side;
-    for (let i = 1; i < candidates.length; i++) {
-      if (candidates[i].filePath !== filePath) return null;
-      if (candidates[i].side !== side) return null;
-    }
-
-    let startLine = Infinity;
-    let endLine = -Infinity;
-    let afterBlockIndex = null;
-    for (const c of candidates) {
-      if (c.startLine < startLine) startLine = c.startLine;
-      if (c.endLine > endLine) endLine = c.endLine;
-      if (c.blockIndex !== null && (afterBlockIndex === null || c.blockIndex > afterBlockIndex)) {
-        afterBlockIndex = c.blockIndex;
-      }
-    }
-
-    return { filePath, startLine, endLine, afterBlockIndex, side };
+    return resolveTextSelectionLineRange(candidates);
   }
 
   function closeEmptyReviewForm() {
@@ -4908,12 +3980,22 @@
     cancelReviewCommentForm();
   }
 
+  // A form's textarea, typed text included, even when its file is scrolled
+  // out of Pierre's virtualized list: the view keeps the unmounted form
+  // element in its annotation cache.
+  function formTextarea(key) {
+    const live = document.querySelector('.comment-form[data-form-key="' + CSS.escape(key) + '"] textarea');
+    if (live) return live;
+    const cached = pierreView && pierreView.annotationElement('form:' + key);
+    return cached ? cached.querySelector('textarea') : null;
+  }
+
   function closeEmptyForms(exceptKey) {
     const toClose = [];
     activeForms.forEach(function(f) {
       if (f.formKey === exceptKey) return;
       if (f.editingId) return; // never auto-close edit-in-progress forms
-      const ta = document.querySelector('.comment-form[data-form-key="' + f.formKey + '"] textarea');
+      const ta = formTextarea(f.formKey);
       const text = ta ? ta.value : (f.draftBody || '');
       if (!text.trim()) toClose.push(f);
     });
@@ -4930,6 +4012,7 @@
       selectionEnd = newForm.endLine;
       renderFileByPath(newForm.filePath);
       focusCommentTextarea(existing.formKey);
+      pierreRevealForm(existing);
       return;
     }
     closeEmptyForms(fk);
@@ -4940,6 +4023,7 @@
     selectionEnd = newForm.endLine;
     renderFileByPath(newForm.filePath);
     focusCommentTextarea(newForm.formKey);
+    pierreRevealForm(newForm);
   }
 
   function openFileCommentForm(filePath) {
@@ -4955,6 +4039,7 @@
     if (existing) {
       renderFileByPath(filePath);
       focusCommentTextarea(existing.formKey);
+      pierreRevealForm(existing);
       return;
     }
     closeEmptyForms(fk);
@@ -4962,24 +4047,15 @@
     addForm(newForm);
     renderFileByPath(filePath);
     focusCommentTextarea(newForm.formKey);
+    pierreRevealForm(newForm);
   }
 
   function createFileCommentForm(formObj) {
-    let initialBody = '';
-    if (formObj.editingId) {
-      const file = getFileByPath(formObj.filePath);
-      if (file) {
-        const existing = file.comments.find(function(c) { return c.id === formObj.editingId; });
-        if (existing) initialBody = existing.body;
-      }
-    } else if (formObj.draftBody) {
-      initialBody = formObj.draftBody;
-    }
     return createCommentFormUI({
       formObj: formObj,
-      headerText: formObj.editingId ? 'Editing comment' : 'Comment',
-      submitText: formObj.editingId ? 'Update' : 'Comment',
-      initialBody: initialBody,
+      headerText: 'Comment',
+      submitText: 'Comment',
+      initialBody: formObj.draftBody || '',
       autoFocus: false
     });
   }
@@ -5714,7 +4790,7 @@
   // before the autosave debounce fires.
   function confirmDiscardCommentForm(formObj) {
     if (!formObj) return true;
-    const ta = document.querySelector('.comment-form[data-form-key="' + formObj.formKey + '"] textarea');
+    const ta = formTextarea(formObj.formKey);
     const text = ta ? ta.value : (formObj.draftBody || '');
     if (!text.trim()) return true;
     return window.confirm('Discard comment?');
@@ -5782,7 +4858,7 @@
 
   window.addEventListener('beforeunload', function() {
     activeForms.forEach(function(formObj) {
-      const el = document.querySelector('.comment-form[data-form-key="' + formObj.formKey + '"] textarea');
+      const el = formTextarea(formObj.formKey);
       if (el) saveDraft(el.value, formObj);
     });
     draftMod.flushAll();
@@ -6052,48 +5128,68 @@
     const allQuoted = quotedComments.concat(formQuotes);
     if (allQuoted.length === 0) return;
 
+    // Index content elements once per mount. The old code ran two
+    // full-section querySelectorAll scans per quoted line (O(Q × L) DOM
+    // queries), which dominated mount time on large files with quoted
+    // comments. One pass here, O(1) map lookups per quoted line below.
+    const pathEsc = CSS.escape(file.path);
+    const docLineMap = new Map(); // source line -> .line-content elements
+    sectionEl.querySelectorAll('.line-block[data-file-path="' + pathEsc + '"]').forEach(function(el) {
+      const s = parseInt(el.dataset.startLine);
+      const e = parseInt(el.dataset.endLine);
+      // Native table rows have one content element per cell. Other
+      // blocks have one content div.
+      const contents = [];
+      el.querySelectorAll('.line-content').forEach(function(content) {
+        contents.push(content);
+      });
+      if (contents.length === 0) return;
+      for (let ln = s; ln <= e; ln++) {
+        let arr = docLineMap.get(ln);
+        if (!arr) {
+          arr = [];
+          docLineMap.set(ln, arr);
+        }
+        for (let ci = 0; ci < contents.length; ci++) {
+          if (arr.indexOf(contents[ci]) === -1) arr.push(contents[ci]);
+        }
+      }
+    });
     allQuoted.forEach(function(comment) {
       // Find the content elements in this comment's line range
       const contentEls = [];
       for (let ln = comment.start_line; ln <= comment.end_line; ln++) {
         // Document view: line-blocks with data-file-path
-        sectionEl.querySelectorAll('.line-block[data-file-path="' + CSS.escape(file.path) + '"]').forEach(function(el) {
-          const s = parseInt(el.dataset.startLine);
-          const e = parseInt(el.dataset.endLine);
-          if (s <= ln && e >= ln) {
-            // Get the content div (skip gutter)
-            const content = el.querySelector('.line-content');
-            if (content && contentEls.indexOf(content) === -1) contentEls.push(content);
+        const docEls = docLineMap.get(ln);
+        if (docEls) {
+          for (let di = 0; di < docEls.length; di++) {
+            if (contentEls.indexOf(docEls[di]) === -1) contentEls.push(docEls[di]);
           }
-        });
-        // Diff view: diff lines with data-diff-line-num
-        // Filter by side to avoid matching the wrong line in unified diff
-        // (deleted and added lines can share the same line number)
-        const commentSide = comment.side || '';
-        sectionEl.querySelectorAll('[data-diff-file-path="' + CSS.escape(file.path) + '"][data-diff-line-num="' + ln + '"]').forEach(function(el) {
-          if (el.dataset.diffSide !== commentSide) return;
-          const content = el.querySelector('.diff-content');
-          if (content && contentEls.indexOf(content) === -1) contentEls.push(content);
-        });
+        }
       }
 
       if (contentEls.length === 0) return;
 
-      // Collect all text nodes across the content elements
-      const textNodes = [];
-      contentEls.forEach(function(el) {
+      // Preserve a whitespace boundary between cells/line blocks while retaining
+      // each real text node's offsets for DOM highlighting.
+      const nodeRanges = [];
+      let fullText = '';
+      contentEls.forEach(function(el, contentIndex) {
+        if (contentIndex > 0) fullText += ' ';
         const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT, null);
         let node;
         while ((node = walker.nextNode())) {
-          if (node.textContent.length > 0) textNodes.push(node);
+          if (node.textContent.length === 0) continue;
+          const start = fullText.length;
+          fullText += node.textContent;
+          nodeRanges.push({ node: node, start: start, end: fullText.length });
         }
       });
 
-      if (textNodes.length === 0) return;
+      if (nodeRanges.length === 0) return;
 
       // Build concatenated text and find the quote within it.
       // Normalize the quote: collapse whitespace/newlines so cross-line selections match.
-      const fullText = textNodes.map(function(n) { return n.textContent; }).join('');
       const normalizedQuote = comment.quote.replace(/\s+/g, ' ');
       const normalizedFull = fullText.replace(/\s+/g, ' ');
       let quoteIdx = -1;
@@ -6140,20 +5236,19 @@
 
       // Walk text nodes to find which ones overlap with the quote range
       const quoteEnd = quoteIdx + matchLen;
-      let pos = 0;
-      for (let i = 0; i < textNodes.length; i++) {
-        const node = textNodes[i];
-        const nodeEnd = pos + node.textContent.length;
-        if (nodeEnd <= quoteIdx) { pos = nodeEnd; continue; }
-        if (pos >= quoteEnd) break;
+      for (let i = 0; i < nodeRanges.length; i++) {
+        const nodeRange = nodeRanges[i];
+        const node = nodeRange.node;
+        if (nodeRange.end <= quoteIdx) continue;
+        if (nodeRange.start >= quoteEnd) break;
 
         // This node overlaps with the quote range
-        const startInNode = Math.max(0, quoteIdx - pos);
-        const endInNode = Math.min(node.textContent.length, quoteEnd - pos);
+        const startInNode = Math.max(0, quoteIdx - nodeRange.start);
+        const endInNode = Math.min(node.textContent.length, quoteEnd - nodeRange.start);
 
         // Skip wrapping whitespace-only matches (e.g. newlines between blocks)
         const matchText = node.textContent.slice(startInNode, endInNode);
-        if (!matchText.trim()) { pos = nodeEnd; continue; }
+        if (!matchText.trim()) continue;
 
         if (startInNode === 0 && endInNode === node.textContent.length) {
           // Wrap entire text node
@@ -6177,7 +5272,6 @@
           if (after) frag.appendChild(document.createTextNode(after));
           node.parentNode.replaceChild(frag, node);
         }
-        pos = nodeEnd;
       }
     });
   }
@@ -6578,9 +5672,9 @@
     section.hidden = false;
     section.innerHTML = '';
 
-    // Match doc layout: file mode centers `.document-wrapper`, so we center the
-    // section too. Git mode renders file-sections full-width, so left-anchor.
-    if (session.mode === 'files') {
+    // File and plan reviews render a centered document, so center the section
+    // with it. Git mode renders file-sections full-width, so left-anchor.
+    if (session.mode === 'files' || session.mode === 'plan') {
       section.dataset.docLayout = 'centered';
     } else {
       delete section.dataset.docLayout;
@@ -7092,7 +6186,9 @@
     renderCommentsPanel();
     if (uiState === 'reviewing') {
       const openTotal = unresolved + hiddenUnresolved;
-      document.getElementById('finishBtn').textContent = openTotal === 0 ? 'Approve' : 'Finish Review';
+      const finishBtn = document.getElementById('finishBtn');
+      finishBtn.textContent = openTotal === 0 ? 'Approve' : 'Finish Review';
+      window.crit.shared.lockFinishBtnIfStopped(finishBtn);
     }
   }
 
@@ -7113,13 +6209,12 @@
   function toggleCommentsPanel() {
     const panel = document.getElementById('commentsPanel');
     const isHidden = panel.classList.contains('comments-panel-hidden');
-    panel.classList.toggle('comments-panel-hidden');
+    setCommentsPanelCollapsed(!isHidden, true);
     if (isHidden) {
       // Close PR panel when opening comments
       document.getElementById('prPanel').classList.add('pr-panel-hidden');
       renderCommentsPanel();
     }
-    updateTocPosition();
   }
 
   function createPanelCommentCard(comment, filePath) {
@@ -7358,7 +6453,8 @@
 
 
   function flashCommentCard(commentCard) {
-    commentCard.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    if (pierreView && pierreViewActive()) scrollPierreElementIntoView(commentCard);
+    else commentCard.scrollIntoView({ behavior: 'smooth', block: 'center' });
     commentCard.classList.remove('comment-card-highlight');
     void commentCard.offsetWidth;
     commentCard.classList.add('comment-card-highlight');
@@ -7401,25 +6497,7 @@
       return;
     }
 
-    // Flat view: original behavior.
-    const section = document.getElementById('file-section-' + filePath);
-    if (!section) return;
-    if (!section.open) section.open = true;
-    const file = getFileByPath(filePath);
-    const flashCardIn = function(el) {
-      if (!el) return;
-      const commentCard = el.querySelector('.comment-card[data-comment-id="' + CSS.escape(commentId) + '"]');
-      if (commentCard) flashCommentCard(commentCard);
-    };
-    // Line comment cards live inside .file-body — mount (or lazy-load) first.
-    if (file && file.lazy) {
-      loadLazyFile(section, file, function onLoaded(newSection) {
-        flashCardIn(newSection || document.getElementById('file-section-' + filePath));
-      });
-      return;
-    }
-    if (file) ensureFileBodyMounted(section, file);
-    flashCardIn(section);
+    if (pierreView && pierreViewActive()) pierreJumpToComment(commentId, filePath, flashCommentCard);
   }
 
   // ===== PR Overview Panel =====
@@ -7429,7 +6507,7 @@
     panel.classList.toggle('pr-panel-hidden');
     // Close comments panel if opening PR panel
     if (isHidden) {
-      document.getElementById('commentsPanel').classList.add('comments-panel-hidden');
+      setCommentsPanelCollapsed(true, true);
       renderPRPanel();
     }
     updateTocPosition();
@@ -7513,7 +6591,7 @@
     if (pr.pr_changed_files !== undefined) {
       const filesStat = document.createElement('span');
       filesStat.className = 'pr-panel-stat';
-      filesStat.innerHTML = '<svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor"><path fill-rule="evenodd" d="M3.75 1.5a.25.25 0 0 0-.25.25v12.5c0 .138.112.25.25.25h8.5a.25.25 0 0 0 .25-.25V6H9.75A1.75 1.75 0 0 1 8 4.25V1.5H3.75zm5.75.56v2.19c0 .138.112.25.25.25h2.19L9.5 2.06zM2 1.75C2 .784 2.784 0 3.75 0h5.086c.464 0 .909.184 1.237.513l3.414 3.414c.329.328.513.773.513 1.237v8.086A1.75 1.75 0 0 1 12.25 15h-8.5A1.75 1.75 0 0 1 2 13.25V1.75z"/></svg>' +
+      filesStat.innerHTML = '<svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor"><path fill-rule="evenodd" d="M3.75 1.5a.25.25 0 0 0-.25.25v11.5c0 .138.112.25.25.25h8.5a.25.25 0 0 0 .25-.25V6H9.75A1.75 1.75 0 0 1 8 4.25V1.5H3.75zm5.75.56v2.19c0 .138.112.25.25.25h2.19L9.5 2.06zM2 1.75C2 .784 2.784 0 3.75 0h5.086c.464 0 .909.184 1.237.513l3.414 3.414c.329.328.513.773.513 1.237v8.086A1.75 1.75 0 0 1 12.25 15h-8.5A1.75 1.75 0 0 1 2 13.25V1.75z"/></svg>' +
         pr.pr_changed_files + ' file' + (pr.pr_changed_files !== 1 ? 's' : '');
       statsSection.appendChild(filesStat);
     }
@@ -7609,11 +6687,13 @@
         finishBtn.classList.add('btn-primary');
         document.getElementById('waitingEdits').textContent = '';
         waitingOverlay.classList.remove('active');
+        window.crit.shared.lockFinishBtnIfStopped(finishBtn);
         break;
       case 'waiting':
         finishBtn.textContent = 'Waiting...';
         finishBtn.disabled = true;
         finishBtn.classList.remove('btn-primary');
+        window.crit.shared.lockFinishBtnIfStopped(finishBtn);
         document.getElementById('waitingEdits').textContent = '';
         document.getElementById('promptCopyRow').style.display = '';
         document.getElementById('waitingDivider').style.display = '';
@@ -7775,7 +6855,6 @@
           prevState[files[pi].path] = {
             viewMode: files[pi].viewMode,
             collapsed: files[pi].collapsed,
-            diffLoaded: files[pi].diffLoaded,
             viewed: files[pi].viewed,
             fileHash: files[pi].fileHash,
           };
@@ -7802,7 +6881,6 @@
             files[fi].viewMode = prev.viewMode;
             // Lazy files must stay collapsed — they have no content to render
             if (!files[fi].lazy && !contentChanged) files[fi].collapsed = prev.collapsed;
-            if (prev.diffLoaded) files[fi].diffLoaded = prev.diffLoaded;
             if (prev.viewed && !contentChanged) files[fi].viewed = true;
           }
         }
@@ -7817,6 +6895,7 @@
         focusedBlockIndex = null;
         focusedFilePath = null;
         focusedElement = null;
+        clearPierreFocus();
         diffActive = false;
         reviewCommentFormActive = false;
         reviewCommentEditingId = null;
@@ -7898,16 +6977,14 @@
           saveOpenFormContent(files[i].path);
         }
         checkAgentReplies(reviewComments);
-        // Re-render only the files whose comments actually changed. Rebuilding
-        // every section would re-defer all off-screen bodies, collapsing the
-        // document height and throwing the reader back to the top.
+        // Re-render only the files whose comments actually changed.
         const inStory = storyActive();
         for (let i = 0; i < files.length; i++) {
           const before = previousCommentSignatures.get(files[i].path) || '[]';
           const after = JSON.stringify(files[i].comments || []);
           if (before === after) continue;
           if (inStory) renderStoryFileByPath(files[i].path);
-          else renderFileByPath(files[i].path, { preserveDeferred: true });
+          else renderFileByPath(files[i].path);
         }
         if (!inStory && JSON.stringify(reviewComments || []) !== previousReviewSignature) {
           renderReviewConversation();
@@ -7988,7 +7065,7 @@
           storyCleared = true;
           storyHidden = false;
           storyExpandedFileCache.clear();
-          applyStoryPresence();
+          reloadForScope();
         }
       } catch (err) {
         console.error('story-updated parse:', err);
@@ -8099,10 +7176,7 @@
         // Find the line block matching this heading's start line
         const target = sectionEl && sectionEl.querySelector('.line-block[data-start-line="' + item.startLine + '"]');
         if (target) {
-          const mainHeader = document.querySelector('.header');
-          const offset = (mainHeader ? mainHeader.offsetHeight : 49) + 8;
-          const y = target.getBoundingClientRect().top + window.scrollY - offset;
-          window.scrollTo({ top: y, behavior: 'smooth' });
+          scrollReviewToElement(target, 8, 'smooth');
         } else {
           scrollToFile(item.filePath);
         }
@@ -8115,16 +7189,38 @@
     setupTocScrollspy(allItems);
   }
 
+  // The review list scrolls inside Pierre's container (#filesContainer) when
+  // the Pierre view is active, otherwise with the window (story pane).
+  function reviewScroller() {
+    return pierreView && pierreViewActive() ? document.getElementById('filesContainer') : window;
+  }
+
+  // Top edge (viewport px) that scrolled content disappears under.
+  function reviewScrollerTop() {
+    const scroller = reviewScroller();
+    if (scroller !== window) return scroller.getBoundingClientRect().top;
+    return document.querySelector('.header')?.offsetHeight || 49;
+  }
+
+  // Scroll the review list so `el` sits `offset` px below its top edge.
+  function scrollReviewToElement(el, offset, behavior) {
+    const scroller = reviewScroller();
+    const delta = el.getBoundingClientRect().top - reviewScrollerTop() - offset;
+    if (scroller === window) window.scrollTo({ top: window.scrollY + delta, behavior: behavior });
+    else scroller.scrollTo({ top: scroller.scrollTop + delta, behavior: behavior });
+  }
+
   let tocScrollHandler = null;
+  let tocScrollTarget = null;
   function setupTocScrollspy(items) {
     if (tocScrollHandler) {
-      window.removeEventListener('scroll', tocScrollHandler);
+      tocScrollTarget.removeEventListener('scroll', tocScrollHandler);
       tocScrollHandler = null;
     }
     if (!items || items.length === 0) return;
 
     tocScrollHandler = function() {
-      const headerHeight = (document.querySelector('.header')?.offsetHeight || 49) + 16;
+      const headerHeight = reviewScrollerTop() + 16;
       let activeItem = null;
 
       for (const item of items) {
@@ -8146,7 +7242,8 @@
       }
     };
 
-    window.addEventListener('scroll', tocScrollHandler, { passive: true });
+    tocScrollTarget = reviewScroller();
+    tocScrollTarget.addEventListener('scroll', tocScrollHandler, { passive: true });
     tocScrollHandler();
   }
 
@@ -8156,9 +7253,7 @@
     if (!hash || hash === '#') return;
     const target = document.getElementById(decodeURIComponent(hash.slice(1)));
     if (!target) return;
-    const headerHeight = (document.querySelector('.header')?.offsetHeight || 49) + 8;
-    const y = target.getBoundingClientRect().top + window.scrollY - headerHeight;
-    window.scrollTo({ top: y, behavior: 'instant' });
+    scrollReviewToElement(target, 8, 'instant');
   }
   window.addEventListener('hashchange', scrollToHashHeading);
 
@@ -8178,12 +7273,50 @@
 
   // ===== Mermaid =====
   function getMermaidTheme() {
-    return window.crit.shared.isDarkTheme() ? 'dark' : 'default';
+    const dataTheme = document.documentElement.getAttribute('data-theme');
+    if (dataTheme === 'light') return 'default';
+    if (dataTheme === 'dark') return 'dark';
+    // System theme: check prefers-color-scheme
+    return window.matchMedia('(prefers-color-scheme: light)').matches ? 'default' : 'dark';
+  }
+
+  function mermaidOptions() {
+    if (!document.documentElement.dataset.critPalette) return { startOnLoad: false, theme: getMermaidTheme() };
+    const css = getComputedStyle(document.documentElement);
+    const role = function(name) { return css.getPropertyValue('--crit-palette-' + name).trim(); };
+    return { startOnLoad: false, theme: 'base', themeVariables: {
+      darkMode: getMermaidTheme() === 'dark', background: role('bg'),
+      primaryColor: role('surface'), primaryTextColor: role('fg'), primaryBorderColor: role('border'),
+      secondaryColor: role('elevated'), tertiaryColor: role('bg'), lineColor: role('muted'),
+      textColor: role('fg'), mainBkg: role('surface'), nodeBorder: role('border'),
+      edgeLabelBackground: role('bg'), fontFamily: css.getPropertyValue('--crit-font-body').trim(),
+    } };
+  }
+
+  // Fenced code outside rendered documents (comment cards, replies, the
+  // comments panel, PR description, story text) renders plain and is
+  // highlighted once its grammar has loaded. One observer covers every place
+  // such markdown is inserted; each block is upgraded once.
+  function watchCodeBlocks() {
+    const upgrade = window.crit.codeHighlight.upgrade;
+    window.crit.codeHighlight.configure({ pool: pierreWorkerPoolReady });
+    upgrade(document.body);
+    new MutationObserver(function(records) {
+      for (let i = 0; i < records.length; i++) {
+        const added = records[i].addedNodes;
+        for (let j = 0; j < added.length; j++) {
+          if (added[j].nodeType === 1) upgrade(added[j].matches('pre') ? added[j].parentNode : added[j]);
+        }
+      }
+    }).observe(document.body, { childList: true, subtree: true });
   }
 
   function renderMermaidBlocks() {
+    // Any document rebuild invalidates the detached overlay clone (and its
+    // theme) — close the overlay rather than show a stale diagram.
+    closeMermaidOverlay();
     if (typeof mermaid === 'undefined') return;
-    mermaid.initialize({ startOnLoad: false, theme: getMermaidTheme() });
+    mermaid.initialize(mermaidOptions());
     const codes = document.querySelectorAll('code.language-mermaid');
     codes.forEach(function(code) {
       const pre = code.parentElement;
@@ -8194,21 +7327,322 @@
       pre.replaceWith(container);
     });
     try { mermaid.run(); } catch {}
+    decorateMermaidBlocks();
+  }
+
+  // ===== Mermaid fullscreen overlay (GitHub-style pan/zoom) =====
+  // Expand button on each rendered diagram opens #mermaidOverlay with a
+  // detached SVG clone. Pan via drag, zoom via wheel / pinch / buttons.
+  // Pure CSS transform — no new dependencies. The clone is detached, so
+  // inline re-renders never disturb the overlay; a theme change closes it
+  // because the clone keeps the old theme's colors.
+  const mermaidOverlayState = {
+    open: false,
+    trigger: null,
+    scale: 1,
+    x: 0,
+    y: 0,
+    installed: false
+  };
+  const MERMAID_ZOOM_MIN = 0.1;
+  const MERMAID_ZOOM_MAX = 8;
+
+  function mermaidOverlayNodes() {
+    return {
+      overlay: document.getElementById('mermaidOverlay'),
+      viewport: document.getElementById('mermaidOverlayViewport'),
+      canvas: document.getElementById('mermaidOverlayCanvas'),
+      label: document.getElementById('mermaidZoomLabel'),
+      closeBtn: document.getElementById('mermaidOverlayClose'),
+      zoomIn: document.getElementById('mermaidZoomIn'),
+      zoomOut: document.getElementById('mermaidZoomOut'),
+      zoomReset: document.getElementById('mermaidZoomReset')
+    };
+  }
+
+  function mermaidOverlayApply() {
+    const nodes = mermaidOverlayNodes();
+    if (!nodes.canvas) return;
+    nodes.canvas.style.transform = 'translate(' + mermaidOverlayState.x + 'px, ' + mermaidOverlayState.y + 'px) scale(' + mermaidOverlayState.scale + ')';
+    if (nodes.label) nodes.label.textContent = Math.round(mermaidOverlayState.scale * 100) + '%';
+  }
+
+  function mermaidOverlayZoomAt(factor, clientX, clientY) {
+    const nodes = mermaidOverlayNodes();
+    if (!nodes.viewport) return;
+    const rect = nodes.viewport.getBoundingClientRect();
+    const px = clientX - rect.left;
+    const py = clientY - rect.top;
+    const next = Math.min(MERMAID_ZOOM_MAX, Math.max(MERMAID_ZOOM_MIN, mermaidOverlayState.scale * factor));
+    if (next === mermaidOverlayState.scale) return;
+    const ratio = next / mermaidOverlayState.scale;
+    mermaidOverlayState.x = px - (px - mermaidOverlayState.x) * ratio;
+    mermaidOverlayState.y = py - (py - mermaidOverlayState.y) * ratio;
+    mermaidOverlayState.scale = next;
+    mermaidOverlayApply();
+  }
+
+  function mermaidOverlayZoomCenter(factor) {
+    const nodes = mermaidOverlayNodes();
+    if (!nodes.viewport) return;
+    const rect = nodes.viewport.getBoundingClientRect();
+    mermaidOverlayZoomAt(factor, rect.left + rect.width / 2, rect.top + rect.height / 2);
+  }
+
+  // Fit the cloned SVG into the viewport (capped so tiny diagrams don't blow up).
+  function mermaidOverlayFit() {
+    const nodes = mermaidOverlayNodes();
+    if (!nodes.viewport || !nodes.canvas) return;
+    const svg = nodes.canvas.querySelector('svg');
+    mermaidOverlayState.scale = 1;
+    mermaidOverlayState.x = 0;
+    mermaidOverlayState.y = 0;
+    if (svg) {
+      let w = 0;
+      let h = 0;
+      const vb = svg.getAttribute('viewBox');
+      if (vb) {
+        const parts = vb.trim().split(/[\s,]+/);
+        w = parseFloat(parts[2]);
+        h = parseFloat(parts[3]);
+      }
+      if (!(w > 0) || !(h > 0)) {
+        const r = svg.getBoundingClientRect();
+        w = r.width;
+        h = r.height;
+      }
+      if (w > 0 && h > 0) {
+        const vw = nodes.viewport.clientWidth - 48;
+        const vh = nodes.viewport.clientHeight - 48;
+        if (vw > 0 && vh > 0) {
+          mermaidOverlayState.scale = Math.min(vw / w, vh / h, 2);
+          mermaidOverlayState.x = (nodes.viewport.clientWidth - w * mermaidOverlayState.scale) / 2;
+          mermaidOverlayState.y = (nodes.viewport.clientHeight - h * mermaidOverlayState.scale) / 2;
+        }
+      }
+    }
+    mermaidOverlayApply();
+  }
+
+  function openMermaidOverlay(sourceSvg, trigger) {
+    const nodes = mermaidOverlayNodes();
+    if (!nodes.overlay || !sourceSvg || !nodes.canvas) return;
+    nodes.canvas.innerHTML = '';
+    const clone = sourceSvg.cloneNode(true);
+    // Mermaid emits width="100%" + a max-width cap. Inside the overlay the
+    // canvas sizes to content (width: max-content), which makes a percentage
+    // width resolve circularly and the diagram collapse. Pin the clone to its
+    // natural size so fit/center math holds. Prefer the viewBox; fall back to
+    // the live source rect (the clone itself may already be collapsed).
+    let natW = 0;
+    let natH = 0;
+    const vb = clone.getAttribute('viewBox');
+    if (vb) {
+      const parts = vb.trim().split(/[\s,]+/);
+      natW = parseFloat(parts[2]);
+      natH = parseFloat(parts[3]);
+    }
+    if (!(natW > 0) || !(natH > 0)) {
+      const srcRect = sourceSvg.getBoundingClientRect();
+      natW = srcRect.width;
+      natH = srcRect.height;
+    }
+    if (natW > 0 && natH > 0) {
+      clone.setAttribute('width', String(natW));
+      clone.setAttribute('height', String(natH));
+      if (clone.style) clone.style.removeProperty('max-width');
+    }
+    nodes.canvas.appendChild(clone);
+    mermaidOverlayState.open = true;
+    mermaidOverlayState.trigger = trigger || null;
+    installMermaidOverlay();
+    nodes.overlay.classList.add('active');
+    document.body.style.overflow = 'hidden';
+    mermaidOverlayFit();
+    if (nodes.closeBtn && nodes.closeBtn.focus) nodes.closeBtn.focus();
+  }
+
+  function closeMermaidOverlay() {
+    const nodes = mermaidOverlayNodes();
+    if (!mermaidOverlayState.open) return;
+    mermaidOverlayState.open = false;
+    if (nodes.overlay) nodes.overlay.classList.remove('active');
+    if (nodes.canvas) nodes.canvas.innerHTML = '';
+    document.body.style.overflow = '';
+    const trigger = mermaidOverlayState.trigger;
+    mermaidOverlayState.trigger = null;
+    // The trigger stays rendered (transparent until hover/focus), so focus()
+    // lands even outside hover — e.g. the keyboard flow.
+    if (trigger && document.contains(trigger) && trigger.focus) trigger.focus();
+  }
+
+  function mermaidOverlayTrapTab(e) {
+    if (e.key !== 'Tab') return;
+    const nodes = mermaidOverlayNodes();
+    if (!nodes.overlay) return;
+    const focusables = nodes.overlay.querySelectorAll('button:not([disabled])');
+    if (!focusables || focusables.length === 0) return;
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    if (e.shiftKey && document.activeElement === first) {
+      e.preventDefault();
+      last.focus();
+    } else if (!e.shiftKey && document.activeElement === last) {
+      e.preventDefault();
+      first.focus();
+    }
+  }
+
+  // One-pointer drag pans; two-pointer pinch zooms. Installed once — the
+  // overlay shell lives in index.html and survives document re-renders.
+  function installMermaidOverlay() {
+    if (mermaidOverlayState.installed) return;
+    const nodes = mermaidOverlayNodes();
+    if (!nodes.overlay || !nodes.viewport) return;
+    mermaidOverlayState.installed = true;
+
+    const activePointers = new Map();
+    let panAnchor = null;
+    let pinchStart = 0;
+    let pinchScale = 1;
+
+    // Re-anchor the pinch baseline on every pointer-count change so adding
+    // or lifting a finger mid-gesture never causes a zoom jump.
+    function capturePinchBaseline() {
+      const pts = Array.from(activePointers.values());
+      if (pts.length < 2) return;
+      pinchStart = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
+      pinchScale = mermaidOverlayState.scale;
+    }
+
+    if (nodes.zoomIn) nodes.zoomIn.addEventListener('click', function () { mermaidOverlayZoomCenter(1.25); });
+    if (nodes.zoomOut) nodes.zoomOut.addEventListener('click', function () { mermaidOverlayZoomCenter(1 / 1.25); });
+    if (nodes.zoomReset) nodes.zoomReset.addEventListener('click', function () { mermaidOverlayFit(); });
+    if (nodes.closeBtn) nodes.closeBtn.addEventListener('click', function () { closeMermaidOverlay(); });
+    nodes.overlay.addEventListener('click', function (e) {
+      if (e.target === nodes.overlay) closeMermaidOverlay();
+    });
+    nodes.overlay.addEventListener('keydown', mermaidOverlayTrapTab);
+    document.addEventListener('keydown', function (e) {
+      // Note: no defaultPrevented check — the app-wide keymap (below)
+      // unconditionally preventDefaults Escape, so honoring it would break
+      // Esc-to-close entirely. Esc dismissing both the overlay and any
+      // background form matches the existing "cancel whatever" convention.
+      if (e.key !== 'Escape') return;
+      if (mermaidOverlayState.open) {
+        e.preventDefault();
+        closeMermaidOverlay();
+      }
+    });
+
+    nodes.viewport.addEventListener('wheel', function (e) {
+      if (!mermaidOverlayState.open) return;
+      e.preventDefault();
+      mermaidOverlayZoomAt(e.deltaY < 0 ? 1.12 : 1 / 1.12, e.clientX, e.clientY);
+    }, { passive: false });
+
+    nodes.viewport.addEventListener('pointerdown', function (e) {
+      if (!mermaidOverlayState.open) return;
+      try { nodes.viewport.setPointerCapture(e.pointerId); } catch { /* noop */ }
+      activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      if (activePointers.size === 1) {
+        panAnchor = { x: e.clientX - mermaidOverlayState.x, y: e.clientY - mermaidOverlayState.y };
+        nodes.viewport.classList.add('panning');
+      } else {
+        panAnchor = null;
+        capturePinchBaseline();
+      }
+    });
+    nodes.viewport.addEventListener('pointermove', function (e) {
+      if (!activePointers.has(e.pointerId)) return;
+      activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      if (activePointers.size === 2) {
+        const pts = Array.from(activePointers.values());
+        const dist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
+        if (pinchStart > 0 && dist > 0) {
+          const midX = (pts[0].x + pts[1].x) / 2;
+          const midY = (pts[0].y + pts[1].y) / 2;
+          // Zoom relative to the scale captured when the second pointer
+          // landed, anchored at the gesture midpoint.
+          const rel = (pinchScale * dist / pinchStart) / mermaidOverlayState.scale;
+          mermaidOverlayZoomAt(rel, midX, midY);
+        }
+        return;
+      }
+      if (panAnchor) {
+        mermaidOverlayState.x = e.clientX - panAnchor.x;
+        mermaidOverlayState.y = e.clientY - panAnchor.y;
+        mermaidOverlayApply();
+      }
+    });
+    function endMermaidPointer(e) {
+      activePointers.delete(e.pointerId);
+      if (activePointers.size === 1) {
+        const remaining = Array.from(activePointers.values())[0];
+        panAnchor = { x: remaining.x - mermaidOverlayState.x, y: remaining.y - mermaidOverlayState.y };
+      } else if (activePointers.size >= 2) {
+        capturePinchBaseline();
+      } else {
+        panAnchor = null;
+        nodes.viewport.classList.remove('panning');
+      }
+    }
+    nodes.viewport.addEventListener('pointerup', endMermaidPointer);
+    nodes.viewport.addEventListener('pointercancel', endMermaidPointer);
+  }
+
+  // Expand affordance on each rendered diagram. Idempotent — safe to run
+  // after every renderMermaidBlocks() call. The button lives on the
+  // .mermaid-block (not inside .mermaid) so mermaid re-renders never wipe
+  // it, and clicks stopPropagation so comment gestures are unaffected.
+  function decorateMermaidBlocks() {
+    installMermaidOverlay();
+    const blocks = document.querySelectorAll('.line-content.mermaid-block');
+    blocks.forEach(function (block) {
+      if (block.querySelector('.mermaid-expand')) return;
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'mermaid-expand';
+      btn.setAttribute('aria-label', 'Open diagram fullscreen');
+      btn.setAttribute('title', 'Open fullscreen');
+      btn.textContent = '⛶ Expand';
+      btn.addEventListener('click', function (e) {
+        e.stopPropagation();
+        const svg = block.querySelector('.mermaid svg');
+        if (!svg) return;
+        openMermaidOverlay(svg, btn);
+      });
+      block.appendChild(btn);
+    });
   }
 
   // ===== Theme =====
   function initTheme() {
     const saved = getSetting('theme', 'system');
     applyTheme(saved);
+    window.matchMedia('(prefers-color-scheme: light)').addEventListener('change', function() {
+      if (getSetting('theme', 'system') === 'system') window.applyTheme('system');
+    });
+  }
+
+  function applyCritPalette() {
+    window.crit.themePalette.applySaved();
   }
 
   window.applyTheme = function(choice) {
     setSetting('theme', choice);
-    window.crit.shared.applyThemeChoice(choice);
+    if (choice === 'light') document.documentElement.setAttribute('data-theme', 'light');
+    else if (choice === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+    else document.documentElement.removeAttribute('data-theme');
+    applyCritPalette();
+    if (pierreView) pierreView.setThemeType(window.crit.pierreAdapter.themeTypeFor(choice));
+    if (storyActive() && window.PierreDiffs) renderStory();
 
+    // The fullscreen clone keeps the old theme's colors — close it.
+    closeMermaidOverlay();
     // Re-initialize mermaid diagrams with updated theme
     if (typeof mermaid !== 'undefined') {
-      mermaid.initialize({ startOnLoad: false, theme: getMermaidTheme() });
+      mermaid.initialize(mermaidOptions());
       try { mermaid.run(); } catch {}
     }
   };
@@ -8268,7 +7702,7 @@
       document.querySelectorAll('#diffModeToggle .toggle-btn').forEach(function(b) {
         b.classList.toggle('active', b.dataset.mode === mode);
       });
-      if (storyActive()) renderStory(); else renderAllFilesKeepingPlace();
+      if (storyActive()) renderStory(); else renderAllFiles();
     });
   });
 
@@ -8276,7 +7710,7 @@
   document.getElementById('diffToggle').addEventListener('click', function() {
     diffActive = !diffActive;
     updateDiffModeToggle();
-    renderAllFilesKeepingPlace();
+    renderAllFiles();
   });
 
   // ===== Compare chrome (target + commit range) =====
@@ -8310,11 +7744,11 @@
   }
 
   function currentFileDataScope() {
-    return storyHasContent(session && session.story) && !storyHidden ? 'all' : effectiveDiffScope();
+    return storyNeedsRawDiff() ? 'all' : effectiveDiffScope();
   }
 
   function currentSessionFetchScope() {
-    return storyHasContent(session && session.story) && !storyHidden ? 'all' : effectiveDiffScope();
+    return storyNeedsRawDiff() ? 'all' : effectiveDiffScope();
   }
 
   function restoreWorkingTreeDiffScope() {
@@ -8923,7 +8357,8 @@
   // changing diffScope itself, so include those derived scopes in the key.
   let reloadInFlightKey = null;
   async function reloadForScope() {
-    const key = currentSessionFetchScope() + '\0' + currentFileDataScope() + '\0' + diffCommit;
+    const diffFetchMode = ignoreWhitespace && !storyNeedsRawDiff() ? 'filtered' : 'raw';
+    const key = currentSessionFetchScope() + '\0' + currentFileDataScope() + '\0' + diffCommit + '\0' + diffFetchMode;
     if (reloadInFlight && reloadInFlightKey === key) return reloadInFlight;
     if (reloadInFlight) {
       // Different inputs — chain after the in-flight reload finishes so we
@@ -8941,8 +8376,7 @@
         // the final file content hash. Cached Story clones are keyed by that
         // hash, so invalidate them before loading the new scoped file data.
         storyExpandedFileCache.clear();
-        document.getElementById('filesContainer').innerHTML =
-          '<div class="loading" style="padding: 40px; text-align: center; color: var(--crit-editor-fg-muted);">Loading...</div>';
+        showFilesMessage('Loading...');
 
         let sessionUrl = '/api/session?scope=' + enc(currentSessionFetchScope());
         if (diffCommit) sessionUrl += '&commit=' + enc(diffCommit);
@@ -8963,8 +8397,7 @@
         }
 
         if (!session.files || session.files.length === 0) {
-          document.getElementById('filesContainer').innerHTML =
-            '<div class="loading" style="padding: 40px; text-align: center; color: var(--crit-editor-fg-muted);">No ' + diffScope + ' changes</div>';
+          showFilesMessage('No ' + diffScope + ' changes');
           files = [];
           renderFileTree();
           updateCommentCount();
@@ -8991,6 +8424,133 @@
       }
     })();
     return reloadInFlight;
+  }
+
+  // ===== Sidebar Toggle (file tree in diff mode, chapter rail in story) =====
+  // One header-left control; same icon. Diff: collapses the file tree.
+  // Story: collapses the chapter rail (desktop slide / mobile off-canvas drawer).
+  function isStoryMobileRail() {
+    return window.matchMedia('(max-width: 768px)').matches;
+  }
+
+  function isStoryRailCollapsed() {
+    if (isStoryMobileRail()) return !document.body.classList.contains('crit-story-rail-open');
+    return document.body.classList.contains('crit-story-rail-collapsed');
+  }
+
+  function syncSidebarToggleAria() {
+    const btn = document.getElementById('fileTreeToggle');
+    if (!btn) return;
+    const expanded = (typeof storyActive === 'function' && storyActive())
+      ? !isStoryRailCollapsed()
+      : !document.body.classList.contains('file-tree-collapsed');
+    btn.setAttribute('aria-expanded', expanded ? 'true' : 'false');
+  }
+
+  // Keep the left toggle visible whenever story is active (chapter rail), even
+  // if renderFileTree ran before applyStoryPresence and hid it for single-file.
+  function syncSidebarToggleVisibility() {
+    const treeToggle = document.getElementById('fileTreeToggle');
+    if (!treeToggle) return;
+    if (typeof storyActive === 'function' && storyActive()) {
+      treeToggle.style.display = '';
+      return;
+    }
+    if (files.length <= 1 && session && session.mode !== 'git') {
+      treeToggle.style.display = 'none';
+    } else {
+      treeToggle.style.display = '';
+    }
+  }
+
+  function setFileTreeCollapsed(collapsed, animate) {
+    const panel = document.getElementById('fileTreePanel');
+    // Slide distance = the panel's own width, which the user can resize.
+    // The negative margin shifts the panel without changing its width, so
+    // this measures correctly in both directions.
+    const w = panel.getBoundingClientRect().width;
+    if (w > 0) document.body.style.setProperty('--file-tree-width', w + 'px');
+    if (animate) startFileTreeAnimation();
+    document.body.classList.toggle('file-tree-collapsed', collapsed);
+    setSetting('fileTree', collapsed ? 'collapsed' : 'open');
+    syncSidebarToggleAria();
+  }
+
+  // Arms the slide transition for the state change that follows. The forced
+  // style flush is the point: a transition declared in the same task as the
+  // change it should animate never runs, because the browser has no
+  // pre-change style with the transition live.
+  function startFileTreeAnimation() {
+    document.body.classList.add('file-tree-anim');
+    document.body.getBoundingClientRect();
+  }
+
+  function setStoryRailCollapsed(collapsed, animate) {
+    const rail = document.getElementById('storyRail');
+    if (!rail) return;
+    if (isStoryMobileRail()) {
+      document.body.classList.toggle('crit-story-rail-open', !collapsed);
+    } else {
+      const w = rail.getBoundingClientRect().width;
+      if (w > 0) document.body.style.setProperty('--story-rail-width', w + 'px');
+      if (animate) {
+        document.body.classList.add('story-rail-anim');
+        document.body.getBoundingClientRect();
+      }
+      document.body.classList.toggle('crit-story-rail-collapsed', collapsed);
+    }
+    syncSidebarToggleAria();
+  }
+
+  function toggleSidebar(animate) {
+    if (typeof storyActive === 'function' && storyActive()) {
+      setStoryRailCollapsed(!isStoryRailCollapsed(), animate);
+      return;
+    }
+    setFileTreeCollapsed(!document.body.classList.contains('file-tree-collapsed'), animate);
+  }
+
+  document.getElementById('fileTreeToggle').addEventListener('click', function() {
+    // Animate user toggles only — a sidebar restored collapsed at load
+    // shouldn't slide in.
+    toggleSidebar(true);
+  });
+
+  // Drop the rail class that doesn't apply on this breakpoint so a leftover
+  // crit-story-rail-collapsed can't keep the mobile drawer invisible under
+  // an open scrim (and vice versa).
+  (function wireStoryRailBreakpoint() {
+    const mq = window.matchMedia('(max-width: 768px)');
+    function onBreakpointChange() {
+      if (typeof storyActive !== 'function' || !storyActive()) return;
+      if (mq.matches) {
+        document.body.classList.remove('crit-story-rail-collapsed');
+      } else {
+        document.body.classList.remove('crit-story-rail-open');
+      }
+      syncSidebarToggleAria();
+    }
+    if (mq.addEventListener) mq.addEventListener('change', onBreakpointChange);
+    else if (mq.addListener) mq.addListener(onBreakpointChange);
+  })();
+
+  // ===== Comments Panel Toggle (mirrors file-tree slide on right) =====
+  function setCommentsPanelCollapsed(collapsed, animate) {
+    const panel = document.getElementById('commentsPanel');
+    if (!panel) return;
+    const w = panel.getBoundingClientRect().width;
+    if (w > 0) document.body.style.setProperty('--comments-panel-width', w + 'px');
+    if (animate) startCommentsPanelAnimation();
+    panel.classList.toggle('comments-panel-hidden', collapsed);
+    // Not persisted yet — keeps the existing "hidden after reload" test green.
+    // To mirror file-tree persistence, replace with:
+    // setSetting('commentsPanel', collapsed ? 'collapsed' : 'open');
+    updateTocPosition();
+  }
+
+  function startCommentsPanelAnimation() {
+    document.body.classList.add('comments-panel-anim');
+    document.body.getBoundingClientRect();
   }
 
   // ===== TOC Toggle =====
@@ -9048,58 +8608,18 @@
   }
 
   function highlightNavComment(commentId, filePath) {
-    const panel = document.getElementById('commentsPanel');
-    function applyHighlight(root) {
-      if (!root) return false;
-      const candidates = root.querySelectorAll
-        ? root.querySelectorAll('.comment-card[data-comment-id="' + CSS.escape(commentId) + '"]')
-        : [];
-      let target = null;
-      for (let i = 0; i < candidates.length; i++) {
-        if (panel && panel.contains(candidates[i])) continue;
-        target = candidates[i];
-        break;
-      }
-      if (!target) return false;
-
+    if (!pierreView || !pierreViewActive()) return;
+    pierreJumpToComment(commentId, filePath, function(card) {
       if (navHighlightTimer) {
         clearTimeout(navHighlightTimer);
-        document.querySelectorAll('.comment-nav-highlight').forEach(function(el) {
-          el.classList.remove('comment-nav-highlight');
-        });
+        document.querySelectorAll('.comment-nav-highlight').forEach(function(el) { el.classList.remove('comment-nav-highlight'); });
       }
-
-      const header = document.querySelector('.header');
-      const headerHeight = header ? header.offsetHeight : 52;
-      const rect = target.getBoundingClientRect();
-      const fileSection = target.closest('.file-section');
-      const fileHeader = fileSection ? fileSection.querySelector('.file-header') : null;
-      const fileHeaderHeight = fileHeader ? fileHeader.offsetHeight : 0;
-      window.scrollTo({ top: rect.top + window.scrollY - headerHeight - fileHeaderHeight - 16, behavior: 'smooth' });
-      target.classList.add('comment-nav-highlight');
+      card.classList.add('comment-nav-highlight');
       navHighlightTimer = setTimeout(function() {
-        target.classList.remove('comment-nav-highlight');
+        card.classList.remove('comment-nav-highlight');
         navHighlightTimer = null;
       }, 1000);
-      return true;
-    }
-
-    const section = document.getElementById('file-section-' + filePath);
-    if (!section) return;
-    if (!section.open) section.open = true;
-
-    // File-scope cards sit outside .file-body and may already be mounted.
-    if (applyHighlight(section)) return;
-
-    const file = getFileByPath(filePath);
-    if (file && file.lazy) {
-      loadLazyFile(section, file, function onLoaded(newSection) {
-        applyHighlight(newSection || document.getElementById('file-section-' + filePath));
-      });
-      return;
-    }
-    if (file) ensureFileBodyMounted(section, file);
-    applyHighlight(section);
+    });
   }
 
   function navigateToComment(direction) {
@@ -9165,8 +8685,7 @@
   });
 
   document.querySelector('.comments-panel-close').addEventListener('click', function() {
-    document.getElementById('commentsPanel').classList.add('comments-panel-hidden');
-    updateTocPosition();
+    setCommentsPanelCollapsed(true, true);
   });
 
   document.getElementById('prToggle').addEventListener('click', function() {
@@ -9244,11 +8763,13 @@
           }).then(function (cfg) {
             cachedConfig = cfg;
             renderSettingsPane(cfg);
+            renderUpdatesPane(cfg);
             renderAboutPane(cfg);
             loadCodeFonts(cfg);
           }).catch(function () {
             cachedConfig = {};
             renderSettingsPane(cachedConfig);
+            renderUpdatesPane(cachedConfig);
             renderAboutPane(cachedConfig);
             loadCodeFonts(cachedConfig);
           });
@@ -9294,284 +8815,72 @@
     // State -> CSS via body class. Visibility rules live in style.css under
     // `body.hide-resolved .comment-block:has(.resolved-card)`. No DOM walk.
     document.body.classList.toggle('hide-resolved', isHideResolved());
-  }
-
-  function updatePillIndicator(indicatorId, values, current) {
-    const indicator = document.getElementById(indicatorId);
-    if (!indicator) return;
-    const idx = values.indexOf(current);
-    if (idx >= 0) {
-      indicator.style.left = (idx * (100 / values.length)) + '%';
-      indicator.style.width = (100 / values.length) + '%';
-    }
+    syncPierreCommentRanges();
   }
 
   function renderSettingsPane(cfg) {
     const pane = document.getElementById('settingsPane');
     const shared = window.crit && window.crit.settingsPanes;
-    if (shared && shared.renderSettingsTab) {
-      const isGit = session.mode === 'git';
-      const hooks = {
-        applyTheme: window.applyTheme,
-        applyWidth: applyWidth,
-        getHideResolved: isHideResolved,
-        setHideResolved: setHideResolved,
-        onHideResolvedChange: function () { refreshHideResolvedView(); },
-        announceCopy: announceCopy,
-        escape: escapeHtml,
-      };
-      // Ignore-whitespace only applies to code diffs (git mode). Providing the
-      // hooks + show flag only in git mode keeps the toggle out of file/preview
-      // review, where there are no git diffs to recompute.
-      if (isGit) {
-        hooks.getIgnoreWhitespace = function () { return ignoreWhitespace; };
-        hooks.setIgnoreWhitespace = function (v) { ignoreWhitespace = !!v; setSetting('ignoreWhitespace', ignoreWhitespace); };
-        hooks.onIgnoreWhitespaceChange = function () { reloadForScope(); };
-      }
-      shared.renderSettingsTab(pane, {
-        mode: 'code-review',
-        cfg: cfg,
-        show: isGit ? { ignoreWhitespace: true } : undefined,
-        hooks: hooks,
-      });
+    if (!shared || typeof shared.renderSettingsTab !== 'function') {
+      console.error('Crit settings panes failed to load.');
       return;
     }
-    // Fallback (shared module not loaded — should never happen since
-    // crit-settings-panes.js is loaded before app.js).
-    const currentTheme = getSetting('theme', 'system');
-    const currentWidth = getSetting('width', 'default');
-    let html = '';
-    html += '<div class="settings-section-label">Display</div>';
-    html += '<div class="settings-display-group">';
-
-    // Theme row
-    html += '<div class="settings-display-row">';
-    html += '<span class="settings-display-label">Theme</span>';
-    html += '<div class="settings-pill settings-pill--theme" id="settingsThemePill" role="group" aria-label="Theme">';
-    html += '<div class="settings-pill-indicator" id="settingsThemeIndicator"></div>';
-    const themeIcons = {
-      system: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="currentColor"><path fill-rule="evenodd" d="M2 4.25A2.25 2.25 0 0 1 4.25 2h7.5A2.25 2.25 0 0 1 14 4.25v5.5A2.25 2.25 0 0 1 11.75 12h-1.312c.1.128.21.248.328.36a.75.75 0 0 1 .234.545v.345a.75.75 0 0 1-.75.75h-4.5a.75.75 0 0 1-.75-.75v-.345a.75.75 0 0 1 .234-.545c.118-.111.228-.232.328-.36H4.25A2.25 2.25 0 0 1 2 9.75v-5.5Zm2.25-.75a.75.75 0 0 0-.75.75v4.5c0 .414.336.75.75.75h7.5a.75.75 0 0 0 .75-.75v-4.5a.75.75 0 0 0-.75-.75h-7.5Z" clip-rule="evenodd"/></svg>',
-      light: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="currentColor"><path d="M8 1a.75.75 0 0 1 .75.75v1.5a.75.75 0 0 1-1.5 0v-1.5A.75.75 0 0 1 8 1ZM10.5 8a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0ZM12.95 4.11a.75.75 0 1 0-1.06-1.06l-1.062 1.06a.75.75 0 0 0 1.061 1.062l1.06-1.061ZM15 8a.75.75 0 0 1-.75.75h-1.5a.75.75 0 0 1 0-1.5h1.5A.75.75 0 0 1 15 8ZM11.89 12.95a.75.75 0 0 0 1.06-1.06l-1.06-1.062a.75.75 0 0 0-1.062 1.061l1.061 1.06ZM8 12a.75.75 0 0 1 .75.75v1.5a.75.75 0 0 1-1.5 0v-1.5A.75.75 0 0 1 8 12ZM5.172 11.89a.75.75 0 0 0-1.061-1.062L3.05 11.89a.75.75 0 1 0 1.06 1.06l1.06-1.06ZM4 8a.75.75 0 0 1-.75.75h-1.5a.75.75 0 0 1 0-1.5h1.5A.75.75 0 0 1 4 8ZM4.11 5.172A.75.75 0 0 0 5.173 4.11L4.11 3.05a.75.75 0 1 0-1.06 1.06l1.06 1.06Z"/></svg>',
-      dark: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="currentColor"><path d="M14.438 10.148c.19-.425-.321-.787-.748-.601A5.5 5.5 0 0 1 6.453 2.31c.186-.427-.176-.938-.6-.748a6.501 6.501 0 1 0 8.585 8.586Z"/></svg>'
+    const isGit = session.mode === 'git';
+    const hooks = {
+      applyTheme: window.applyTheme,
+      applyWidth: applyWidth,
+      getHideResolved: isHideResolved,
+      setHideResolved: setHideResolved,
+      onHideResolvedChange: function () { refreshHideResolvedView(); },
+      hasActivePendingUpdates: hasActivePendingUpdates,
+      syncPendingUpdateButtons: syncPendingUpdateButtons,
+      announceCopy: announceCopy,
+      escape: escapeHtml,
+      themePalettes: window.crit.palettes,
+      paletteDefaults: window.crit.themePalette.pair(loadSettings(), window.crit.palettes),
+      onRendererSettingChange: async function(key, value) {
+        setSetting(key, value);
+        if (key === 'lightPalette' || key === 'darkPalette' || key === 'boostContrast') {
+          applyCritPalette();
+          const pool = await pierreWorkerPoolReady();
+          if (pool) await pool.setRenderOptions({ theme: pierreDisplayOptions().theme });
+          window.crit.codeHighlight.configure({ pool: pierreWorkerPoolReady });
+          await reloadForScope();
+        } else {
+          const pool = await pierreWorkerPoolReady();
+          if (key === 'inlineDiff' && pool) await pool.setRenderOptions({ lineDiffType: pierreDisplayOptions().lineDiffType });
+          // Line numbers and long lines reach rendered markdown through CSS.
+          window.crit.shared.applyDisplayAttributes();
+          renderAllFiles();
+          if (storyActive()) renderStory();
+        }
+      },
     };
-    ['system', 'light', 'dark'].forEach(function(theme) {
-      const active = theme === currentTheme ? ' active' : '';
-      html += '<button type="button" class="settings-pill-btn' + active + '" data-settings-theme="' + theme + '" title="' + theme.charAt(0).toUpperCase() + theme.slice(1) + ' theme">' + themeIcons[theme] + '</button>';
+    // Ignore-whitespace only applies to code diffs (git mode). Providing the
+    // hooks + show flag only in git mode keeps the toggle out of file/preview
+    // review, where there are no git diffs to recompute.
+    if (isGit) {
+      hooks.getIgnoreWhitespace = function () { return ignoreWhitespace; };
+      hooks.setIgnoreWhitespace = function (v) { ignoreWhitespace = !!v; setSetting('ignoreWhitespace', ignoreWhitespace); };
+      hooks.onIgnoreWhitespaceChange = function () { reloadForScope(); };
+    }
+    shared.renderSettingsTab(pane, {
+      mode: 'code-review',
+      cfg: cfg,
+      show: isGit ? { ignoreWhitespace: true } : undefined,
+      hooks: hooks,
     });
-    html += '</div></div>';
+  }
 
-    // Width row
-    html += '<div class="settings-display-row">';
-    html += '<span class="settings-display-label">Content Width <span style="font-weight:400;color:var(--crit-editor-fg-muted)">(file mode)</span></span>';
-    html += '<div class="settings-pill settings-pill--width" id="settingsWidthPill" role="group" aria-label="Content width">';
-    html += '<div class="settings-pill-indicator" id="settingsWidthIndicator"></div>';
-    ['compact', 'default', 'wide'].forEach(function(w) {
-      const active = w === currentWidth ? ' active' : '';
-      html += '<button type="button" class="settings-pill-btn' + active + '" data-settings-width="' + w + '">' + w.charAt(0).toUpperCase() + w.slice(1) + '</button>';
-    });
-    html += '</div></div>';
-
-    // Hide resolved row
-    const hideResolved = isHideResolved();
-    html += '<div class="settings-display-row">';
-    html += '<span class="settings-display-label">Hide resolved comments</span>';
-    html += '<label class="comments-panel-switch">';
-    html += '<input type="checkbox" id="hideResolvedToggle" aria-label="Hide resolved comments"' + (hideResolved ? ' checked' : '') + '>';
-    html += '<span class="comments-panel-switch-track"><span class="comments-panel-switch-thumb"></span></span>';
-    html += '</label>';
-    html += '</div>';
-
-    html += '</div>'; // close settings-display-group
-
-    // Configuration section
-    html += '<div class="settings-section-label">Configuration</div>';
-    html += '<div class="config-cards">';
-
-    // Update card (shown only when an update is available)
-    if (cfg.latest_version && cfg.version && cfg.latest_version !== cfg.version && !cfg.no_update_check) {
-      const upgradeCmd = 'brew update && brew upgrade crit';
-      const releaseUrl = 'https://github.com/tomasz-tomczyk/crit/releases/tag/v' + escapeHtml(cfg.latest_version);
-      const alreadyDismissed = getSetting('updatesDismissed', '') === cfg.latest_version;
-      html += '<div class="config-card config-card--orange"><div class="config-card-header">';
-      html += '<span class="config-card-icon" style="color:var(--crit-yellow)">&#11014;</span>';
-      html += '<span class="config-card-title">Update available</span>';
-      html += '<span class="config-card-value">v' + escapeHtml(cfg.latest_version) + '</span>';
-      html += '</div>';
-      html += '<div class="config-card-cmd"><span>$ ' + escapeHtml(upgradeCmd) + '</span><button class="config-card-copy" data-copy="' + escapeHtml(upgradeCmd) + '">Copy</button></div>';
-      html += '<div class="config-card-body" id="updateCardBody">';
-      html += '<div class="config-card-actions">';
-      html += '<a class="about-link" href="' + releaseUrl + '" target="_blank" rel="noopener">Release notes</a>';
-      if (alreadyDismissed) {
-        html += '<span class="config-card-dismissed" id="updateDismissedNote">Dismissed — will remind you on next version</span>';
-      } else {
-        html += '<button type="button" class="config-card-dismiss" id="updateDismissBtn" data-dismiss-version="' + escapeHtml(cfg.latest_version) + '">Don\'t remind me until next version</button>';
-      }
-      html += '</div>';
-      html += '</div>';
-      html += '</div>';
-    }
-
-    // Agent Command card
-    if (cfg.agent_cmd_enabled) {
-      html += '<div class="config-card config-card--green"><div class="config-card-header">';
-      html += '<span class="config-card-icon" style="color:var(--crit-green)">&#10003;</span>';
-      html += '<span class="config-card-title">Agent Command</span>';
-      html += '</div>';
-      html += '<div class="config-card-cmd-value"><code>' + escapeHtml(cfg.agent_cmd || cfg.agent_name || '') + '</code></div>';
-      html += '</div>';
-    } else {
-      html += '<div class="config-card config-card--orange config-card--unconfigured"><div class="config-card-header">';
-      html += '<span class="config-card-icon" style="color:var(--crit-yellow)">&#9675;</span>';
-      html += '<span class="config-card-title">Agent Command</span>';
-      html += '</div>';
-      html += '<div class="config-card-body">Edit <code>~/.crit.config.json</code> and set <code>agent_cmd</code> to send comments directly to your AI agent. <a href="https://github.com/tomasz-tomczyk/crit#send-to-agent-experimental" target="_blank" rel="noopener" style="color:var(--crit-brand)">Learn more</a></div>';
-      html += '<div class="config-card-snippet">{"agent_cmd": "claude -p"}\n// Also: "opencode run", "aider --message"</div>';
-      html += '</div>';
-    }
-
-    // Integration card (hidden if no_integration_check)
-    if (!cfg.no_integration_check) {
-      const integrations = cfg.integrations || [];
-      const anyInstalled = cfg.any_integration_installed;
-      if (anyInstalled) {
-        const current = integrations.filter(function(i) { return i.status === 'current'; });
-        const stale = integrations.filter(function(i) { return i.status === 'stale'; });
-        if (stale.length > 0) {
-          const si = stale[0];
-          const name = si.agent.replace(/\b\w/g, function(c) { return c.toUpperCase(); }).replace(/-/g, ' ');
-          const dismissedMap = getSetting('dismissedIntegrations', {}) || {};
-          const intAlreadyDismissed = !!si.hash && dismissedMap[si.agent] === si.hash;
-          html += '<div class="config-card config-card--yellow"><div class="config-card-header">';
-          html += '<span class="config-card-icon" style="color:var(--crit-yellow)">&#9888;</span>';
-          html += '<span class="config-card-title">AI Integration</span>';
-          html += '<span class="config-card-value">' + escapeHtml(name) + ' (update available)</span>';
-          html += '</div>';
-          const hintLines = si.hint.split('\n').map(function(l) { return l.trim(); }).filter(Boolean);
-          hintLines.forEach(function(line) {
-            const parts = line.split('|');
-            let label = '';
-            let cmd = line.replace(/^Run:\s*/i, '');
-            if (parts.length === 2) {
-              label = parts[0];
-              cmd = parts[1];
-            }
-            html += '<div class="config-card-cmd">';
-            if (label) html += '<span class="config-card-cmd-label">' + escapeHtml(label) + '</span>';
-            html += '<span>$ ' + escapeHtml(cmd) + '</span><button class="config-card-copy" data-copy="' + escapeHtml(cmd) + '">Copy</button></div>';
-          });
-          if (si.hash) {
-            html += '<div class="config-card-body" id="integrationCardBody">';
-            html += '<div class="config-card-actions config-card-actions--end">';
-            if (intAlreadyDismissed) {
-              html += '<span class="config-card-dismissed" id="integrationDismissedNote">Dismissed — will remind you when this integration changes</span>';
-            } else {
-              html += '<button type="button" class="config-card-dismiss" id="integrationDismissBtn" data-agent="' + escapeHtml(si.agent) + '" data-hash="' + escapeHtml(si.hash) + '">Don\'t remind me until next version</button>';
-            }
-            html += '</div>';
-            html += '</div>';
-          }
-          html += '</div>';
-        } else if (current.length > 0) {
-          const name = current[0].agent.replace(/\b\w/g, function(c) { return c.toUpperCase(); }).replace(/-/g, ' ');
-          html += '<div class="config-card config-card--green"><div class="config-card-header">';
-          html += '<span class="config-card-icon" style="color:var(--crit-green)">&#10003;</span>';
-          html += '<span class="config-card-title">AI Integration</span>';
-          html += '<span class="config-card-value">' + escapeHtml(name) + ' (up to date)</span>';
-          html += '</div></div>';
-        }
-      } else {
-        const available = (cfg.integrations_available || []).join(' \u00b7 ');
-        html += '<div class="config-card config-card--blue config-card--unconfigured"><div class="config-card-header">';
-        html += '<span class="config-card-icon" style="color:var(--crit-brand)">&#128161;</span>';
-        html += '<span class="config-card-title">AI Integration</span>';
-        html += '<span class="config-card-badge">Recommended</span>';
-        html += '</div>';
-        html += '<div class="config-card-body">Install a plugin so your AI agent can launch crit, read comments, and iterate.</div>';
-        html += '<div class="config-card-cmd"><span>$ crit install claude-code</span><button class="config-card-copy" data-copy="crit install claude-code">Copy</button></div>';
-        if (available) html += '<div class="config-card-agents">Also: ' + escapeHtml(available) + '</div>';
-        html += '</div>';
-      }
-    }
-
-    html += '</div>'; // close config-cards
-
-    pane.innerHTML = html;
-
-    // Wire up theme pill clicks
-    pane.querySelectorAll('[data-settings-theme]').forEach(function(btn) {
-      btn.addEventListener('click', function() {
-        const theme = btn.dataset.settingsTheme;
-        applyTheme(theme);
-        pane.querySelectorAll('[data-settings-theme]').forEach(function(b) { b.classList.toggle('active', b.dataset.settingsTheme === theme); });
-        updatePillIndicator('settingsThemeIndicator', ['system', 'light', 'dark'], theme);
-      });
-    });
-    updatePillIndicator('settingsThemeIndicator', ['system', 'light', 'dark'], currentTheme);
-
-    // Wire up width pill clicks
-    pane.querySelectorAll('[data-settings-width]').forEach(function(btn) {
-      btn.addEventListener('click', function() {
-        const w = btn.dataset.settingsWidth;
-        applyWidth(w);
-        pane.querySelectorAll('[data-settings-width]').forEach(function(b) { b.classList.toggle('active', b.dataset.settingsWidth === w); });
-        updatePillIndicator('settingsWidthIndicator', ['compact', 'default', 'wide'], w);
-      });
-    });
-    updatePillIndicator('settingsWidthIndicator', ['compact', 'default', 'wide'], currentWidth);
-
-    // Wire up hide-resolved toggle
-    const hideResolvedToggle = pane.querySelector('#hideResolvedToggle');
-    if (hideResolvedToggle) {
-      hideResolvedToggle.addEventListener('change', function() {
-        setHideResolved(hideResolvedToggle.checked);
-        refreshHideResolvedView();
+  function renderUpdatesPane(cfg) {
+    const shared = window.crit && window.crit.settingsPanes;
+    if (shared && shared.renderUpdatesPane) {
+      shared.renderUpdatesPane(document.getElementById('updatesPane'), cfg, {
+        hasActivePendingUpdates: hasActivePendingUpdates,
+        syncPendingUpdateButtons: syncPendingUpdateButtons,
+        announceCopy: announceCopy,
       });
     }
-
-    // Wire up "Don't remind me" button on the update card
-    const dismissBtn = pane.querySelector('#updateDismissBtn');
-    if (dismissBtn) {
-      dismissBtn.addEventListener('click', function() {
-        const version = dismissBtn.dataset.dismissVersion || '';
-        setSetting('updatesDismissed', version);
-        const body = pane.querySelector('#updateCardBody');
-        if (body) {
-          dismissBtn.outerHTML = '<span class="config-card-dismissed" id="updateDismissedNote">Dismissed — will remind you on next version</span>';
-        }
-      });
-    }
-
-    // Wire up "Don't remind me" button on the AI Integration card
-    const integrationDismissBtn = pane.querySelector('#integrationDismissBtn');
-    if (integrationDismissBtn) {
-      integrationDismissBtn.addEventListener('click', function() {
-        const agent = integrationDismissBtn.dataset.agent || '';
-        const hash = integrationDismissBtn.dataset.hash || '';
-        if (!agent || !hash) return;
-        const map = getSetting('dismissedIntegrations', {}) || {};
-        map[agent] = hash;
-        setSetting('dismissedIntegrations', map);
-        integrationDismissBtn.outerHTML = '<span class="config-card-dismissed" id="integrationDismissedNote">Dismissed — will remind you when this integration changes</span>';
-      });
-    }
-
-    // Wire up copy buttons
-    pane.querySelectorAll('.config-card-copy').forEach(function(btn) {
-      btn.addEventListener('click', function() {
-        const text = btn.dataset.copy;
-        navigator.clipboard.writeText(text).then(function() {
-          btn.textContent = '\u2713 Copied';
-          btn.setAttribute('aria-label', 'Copied');
-          announceCopy();
-          btn.classList.add('copied');
-          setTimeout(function() {
-            btn.textContent = 'Copy';
-            btn.setAttribute('aria-label', 'Copy');
-            btn.classList.remove('copied');
-          }, 1500);
-        });
-      });
-    });
   }
 
   function renderShortcutsPane() {
@@ -9642,45 +8951,41 @@
       }
       case 'visual_mode': {
         e.preventDefault();
-        if (visualMode) {
-          // Toggle off — preserve the focus on the current expansion point.
-          exitVisualMode(true);
-        } else {
-          enterVisualMode();
+        if (pierreView && pierreViewActive()) {
+          if (pierreVisualAnchor) {
+            pierreVisualAnchor = null;
+            document.body.classList.remove('visual-mode');
+          } else if (pierreFocus) {
+            pierreVisualAnchor = Object.assign({}, pierreFocus);
+            document.body.classList.add('visual-mode');
+          }
+          showPierreFocus();
         }
         break;
       }
       case 'comment': {
         e.preventDefault();
-        // Visual mode: comment on the active selection.
-        if (visualMode && selectionStart !== null && selectionEnd !== null) {
-          const fp = visualMode.filePath;
-          if (visualMode.kind === 'markdown') {
-            const file = getFileByPath(fp);
-            if (file && file.lineBlocks) {
-              let lastBlockIndex = -1;
-              for (let i = 0; i < file.lineBlocks.length; i++) {
-                if (file.lineBlocks[i].startLine >= selectionStart && file.lineBlocks[i].endLine <= selectionEnd) {
-                  lastBlockIndex = i;
-                }
-              }
-              if (lastBlockIndex >= 0) {
-                visualMode = null;
-                document.body.classList.remove('visual-mode');
-                openForm({ filePath: fp, afterBlockIndex: lastBlockIndex, startLine: selectionStart, endLine: selectionEnd, editingId: null });
-              }
-            }
-          } else {
-            const side = visualMode.anchorSide;
-            visualMode = null;
-            document.body.classList.remove('visual-mode');
-            openForm({ filePath: fp, afterBlockIndex: null, startLine: selectionStart, endLine: selectionEnd, editingId: null, side: side || undefined });
-          }
-          return;
-        }
         // If text is selected, comment on the selection (with quote).
         // Otherwise fall back to the focused block.
         if (tryOpenFormFromSelection()) return;
+        if (pierreView && pierreViewActive()) {
+          if (!pierreFocus) return;
+          const anchor = pierreVisualAnchor && pierreVisualAnchor.path === pierreFocus.path ? pierreVisualAnchor : pierreFocus;
+          const start = Math.min(anchor.line, pierreFocus.line);
+          pierreVisualAnchor = null;
+          document.body.classList.remove('visual-mode');
+          if (pierreFocus.block !== undefined) {
+            // Document blocks: the form sits after the last block of the range.
+            clearPierreDocVisual();
+            openForm({ filePath: pierreFocus.path, afterBlockIndex: Math.max(anchor.block, pierreFocus.block),
+              startLine: start, endLine: Math.max(anchor.endLine, pierreFocus.endLine), editingId: null });
+            return;
+          }
+          const end = Math.max(anchor.line, pierreFocus.line);
+          const side = anchor.side;
+          openForm({ filePath: pierreFocus.path, afterBlockIndex: null, startLine: start, endLine: end, editingId: null, side: side || undefined });
+          return;
+        }
         if (!focusedElement) return;
         // Markdown line block
         if (focusedElement.dataset.filePath && focusedElement.dataset.blockIndex !== undefined) {
@@ -9746,6 +9051,17 @@
         if (ht) ht.checked = isHideResolved();
         break;
       }
+      case 'toggle_file_tree': {
+        const treeBtn = document.getElementById('fileTreeToggle');
+        // CSS hides the button on mobile (diff) / single-file; inline style
+        // only covers the single-file path in renderFileTree. Read computed
+        // display so `b` no-ops whenever the control is meant to be unavailable.
+        // In story mode the same button stays visible and toggles the chapter rail.
+        if (!treeBtn || getComputedStyle(treeBtn).display === 'none') return;
+        e.preventDefault();
+        treeBtn.click();
+        break;
+      }
       case 'toggle_toc': {
         const tocBtn = document.getElementById('tocToggle');
         if (tocBtn.style.display === 'none') return;
@@ -9799,15 +9115,21 @@
           const form = activeForms[activeForms.length - 1];
           if (confirmDiscardCommentForm(form)) cancelComment(form);
         }
-        else if (visualMode) {
-          exitVisualMode(true);
-        }
         else if (selectionStart !== null) {
           const clearPath = activeFilePath;
           selectionStart = null;
           selectionEnd = null;
           activeFilePath = null;
           if (clearPath) renderFileByPath(clearPath);
+        } else if (pierreVisualAnchor) {
+          // Leave visual mode, keep the focused line.
+          pierreVisualAnchor = null;
+          document.body.classList.remove('visual-mode');
+          showPierreFocus();
+        } else if (pierreFocus) {
+          clearPierreFocus();
+          document.body.classList.remove('visual-mode');
+          clearKeyboardFocusTarget();
         } else if (focusedElement) {
           document.querySelectorAll('.kb-nav.focused').forEach(function(el) { el.classList.remove('focused'); });
           focusedBlockIndex = null;
@@ -9826,6 +9148,17 @@
   // Returns true if a form was opened from an active selection.
   function tryOpenFormFromSelection() {
     const selection = window.getSelection();
+    // Code lines (Pierre shadow roots, list or story); otherwise the light
+    // DOM path below (rendered markdown documents).
+    const sel = window.crit.pierreDOM.pierreSelectionForComment(selection);
+    if (sel) {
+      selection.removeAllRanges();
+      openForm({
+        filePath: sel.filePath, afterBlockIndex: null, startLine: sel.startLine, endLine: sel.endLine,
+        editingId: null, side: sel.side || undefined, quote: sel.quote, quoteOffset: sel.quoteOffset,
+      });
+      return true;
+    }
     const range = getLineRangeFromSelection(selection);
     if (!range) return false;
 
@@ -9846,24 +9179,20 @@
             if (el.dataset.filePath !== range.filePath) return;
             const s = parseInt(el.dataset.startLine), endLn = parseInt(el.dataset.endLine);
             if (s <= ln && endLn >= ln) {
-              const content = el.querySelector('.line-content');
-              if (content && contentEls.indexOf(content) === -1) {
-                fullText += (fullText ? '\n' : '') + content.textContent.trim();
-                contentEls.push(content);
-              }
-            }
-          });
-          const selSide = range.side || '';
-          document.querySelectorAll('[data-diff-file-path][data-diff-line-num="' + ln + '"]').forEach(function(el) {
-            if (el.dataset.diffFilePath !== range.filePath) return;
-            if (el.dataset.diffSide !== selSide) return;
-            const content = el.querySelector('.diff-content');
-            if (content && contentEls.indexOf(content) === -1) {
-              fullText += (fullText ? '\n' : '') + content.textContent.trim();
-              contentEls.push(content);
+              el.querySelectorAll('.line-content').forEach(function(content) {
+                if (contentEls.indexOf(content) === -1) {
+                  fullText += (fullText ? '\n' : '') + content.textContent.trim();
+                  contentEls.push(content);
+                }
+              });
             }
           });
         }
+        // Prefer text clipped to side-filtered contentEls so unified del+add
+        // selections don't pollute the quote with the opposite side.
+        const clipped = selectedTextWithinElements(selection, contentEls);
+        if (contentEls.length > 0) selectedText = clipped;
+
         const normalizedSelected = selectedText.replace(/\s+/g, ' ');
         const normalizedFull = fullText.trim().replace(/\s+/g, ' ');
         if (normalizedSelected !== normalizedFull && selectedText.length <= 300) {
@@ -9879,6 +9208,7 @@
             let charsBefore = 0;
             let foundEl = false;
             for (let ci = 0; ci < contentEls.length; ci++) {
+              if (ci > 0) charsBefore++;
               if (contentEls[ci].contains(startContainer)) {
                 const walker = document.createTreeWalker(contentEls[ci], NodeFilter.SHOW_TEXT, null);
                 let tn;
@@ -9896,13 +9226,8 @@
             }
 
             if (foundEl) {
-              let rawAll = '';
-              const rawUpTo = charsBefore;
-              for (let ri = 0; ri < contentEls.length; ri++) {
-                rawAll += contentEls[ri].textContent;
-                if (contentEls[ri].contains(startContainer)) break;
-              }
-              const textBefore = rawAll.slice(0, rawUpTo);
+              const rawAll = contentEls.map(function(el) { return el.textContent; }).join(' ');
+              const textBefore = rawAll.slice(0, charsBefore);
               quoteOffset = textBefore.replace(/\s+/g, ' ').trimStart().length;
             }
           } catch { /* offset is a nice-to-have */ }
@@ -9917,7 +9242,6 @@
       startLine: range.startLine,
       endLine: range.endLine,
       editingId: null,
-      side: range.side,
       quote: quote,
       quoteOffset: quoteOffset
     });
@@ -10495,6 +9819,10 @@
     return chapters.length > 0 || support.length > 0;
   }
 
+  function storyNeedsRawDiff() {
+    return storyHasContent(session && session.story) && !storyHidden;
+  }
+
   async function hydrateStoryIfMissing(nextSession) {
     if (storyCleared) {
       if (nextSession) delete nextSession.story;
@@ -10651,6 +9979,23 @@
     return { done: done, total: groupFiles.length };
   }
 
+  // Keep the chapter mark button in sync when per-file Viewed state changes.
+  // Updates the existing button in place (preserves scroll/open state) — the
+  // click handler itself reads storyPageProgress live, so only the label needs
+  // syncing here.
+  function updateStoryMarkButton(page) {
+    if (!page || !storyState) return;
+    if (typeof storyView !== 'undefined' && storyView !== storyPageId(page)) return;
+    const view = document.getElementById('crit-story-view-' + storyPageId(page));
+    if (!view) return;
+    const markBtn = view.querySelector('.crit-story-chapter__mark');
+    if (!markBtn) return;
+    const prog = storyPageProgress(page);
+    const allViewed = prog.total > 0 && prog.done >= prog.total;
+    const label = allViewed ? 'Chapter viewed' : 'Mark chapter viewed';
+    if (markBtn.textContent !== label) markBtn.textContent = label;
+  }
+
   function storyStatusClass(page) {
     const p = storyPageProgress(page);
     if (p.total === 0) return '';
@@ -10694,12 +10039,48 @@
     clone.deletions = file.deletions;
     clone.lazy = file.lazy;
     clone.generated = file.generated;
-    clone.diffTooLarge = file.diffTooLarge;
-    clone.diffLoaded = file.diffLoaded;
     clone.fileHash = file.fileHash;
-    clone.highlightCache = file.highlightCache;
-    clone.lang = file.lang;
     clone.viewMode = 'diff';
+  }
+
+  // Story chapters render independently of the flat Diff-view <details>
+  // sections. Lazy files ship with empty diffHunks until opened there, which
+  // made Story show "These hunks are no longer in the diff." (#869). Hydrate
+  // the file data here so chapter groups can filter real hunks.
+  function ensureStoryLazyFile(file) {
+    if (!file || !file.lazy) return Promise.resolve(file);
+    if (file._storyLazyPromise) return file._storyLazyPromise;
+    // Match loadAllFileData: when Story is visible, file data is scoped to
+    // 'all' so chapter hunk_refs line up with the loaded diff.
+    file._storyLazyPromise = loadSingleFile({
+      path: file.path,
+      old_path: file.oldPath,
+      status: file.status,
+      file_type: file.fileType,
+      additions: file.additions,
+      deletions: file.deletions,
+    }, currentFileDataScope()).then(function (loaded) {
+      file.oldPath = loaded.oldPath;
+      file.content = loaded.content;
+      file.previousContent = loaded.previousContent;
+      file.comments = loaded.comments;
+      file.diffHunks = loaded.diffHunks;
+      file._autoExpandDone = false;
+      file.lineBlocks = loaded.lineBlocks;
+      file.previousLineBlocks = loaded.previousLineBlocks;
+      file.tocItems = loaded.tocItems;
+      file.fileHash = loaded.fileHash;
+      file.lazy = false;
+      file._lazyLoading = false;
+      delete file._storyLazyPromise;
+      // Drop clones built against the empty lazy placeholder.
+      storyExpandedFileCache.clear();
+      return file;
+    }).catch(function (err) {
+      delete file._storyLazyPromise;
+      throw err;
+    });
+    return file._storyLazyPromise;
   }
 
   // Build a shallow file clone whose diffHunks are just the referenced ones,
@@ -10738,6 +10119,9 @@
     const copiedHunks = filtered.map(copyDiffHunk);
     const clone = Object.assign({}, file, {
       diffHunks: copiedHunks,
+      // Every hunk of the file, so Pierre's old-side content is rebuilt
+      // correctly when the chapter shows only some of them.
+      allDiffHunks: expandedHunks,
       _autoExpandDone: false,
       // Force diff view for the group body regardless of markdown viewMode.
       viewMode: 'diff',
@@ -11036,7 +10420,11 @@
     markBtn.type = 'button';
     markBtn.className = 'crit-story-chapter__mark';
     markBtn.textContent = allViewed ? 'Chapter viewed' : 'Mark chapter viewed';
-    markBtn.addEventListener('click', function () { markPageViewed(page, !allViewed); });
+    markBtn.addEventListener('click', function () {
+      const cur = storyPageProgress(page);
+      const curAll = cur.total > 0 && cur.done >= cur.total;
+      markPageViewed(page, !curAll);
+    });
     markRow.appendChild(markBtn);
     view.appendChild(markRow);
 
@@ -11088,8 +10476,9 @@
 
   function renderStoryFileGroup(page, filePath, oldStarts, supportReason) {
     const pid = storyPageId(page);
-    const built = cloneFileForHunks(filePath, oldStarts, pid);
     const file = getFileByPath(filePath);
+    // Lazy placeholders have empty diffHunks — don't filter/cache them as a miss.
+    const built = (file && file.lazy) ? null : cloneFileForHunks(filePath, oldStarts, pid);
     const section = document.createElement('details');
     section.className = 'file-section crit-story-file-group';
     section.id = 'story-file-section-' + pid + '-' + filePath;
@@ -11098,7 +10487,7 @@
     if (!file || !file.collapsed) section.open = true;
 
     const header = document.createElement('summary');
-    header.className = 'file-header crit-story-file-header';
+    header.className = 'file-header crit-review-file-header crit-story-file-header';
     header.addEventListener('click', function (e) {
       if (e.target.closest('.file-header-toggle') || e.target.closest('.file-header-viewed') || e.target.closest('.file-comment-btn') || e.target.closest('.file-header-copy-path') || e.target.closest('.crit-story-elsewhere')) {
         e.preventDefault();
@@ -11119,6 +10508,7 @@
     const total = built ? built.total : 0;
     let statText;
     if (supportReason) statText = escapeHtml(supportReason);
+    else if (file && file.lazy) statText = 'Loading\u2026';
     else if (total > 1 && shown < total) statText = 'hunk' + (shown === 1 ? ' ' : 's ') + shown + ' of ' + total;
     else statText = shown + ' hunk' + (shown === 1 ? '' : 's');
     const adds = file ? (file.additions || 0) : 0;
@@ -11128,7 +10518,7 @@
     const dirPath = dirParts.length > 0 ? dirParts.join('/') + '/' : '';
     header.innerHTML =
       '<div class="file-header-chevron"><svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor"><path d="M12.78 5.22a.749.749 0 0 1 0 1.06l-4.25 4.25a.749.749 0 0 1-1.06 0L3.22 6.28a.749.749 0 1 1 1.06-1.06L8 8.939l3.72-3.719a.749.749 0 0 1 1.06 0Z"/></svg></div>' +
-      '<svg class="file-header-icon" viewBox="0 0 16 16" fill="var(--crit-editor-fg-muted)"><path fill-rule="evenodd" d="M3.75 1.5a.25.25 0 0 0-.25.25v12.5c0 .138.112.25.25.25h8.5a.25.25 0 0 0 .25-.25V6H9.75A1.75 1.75 0 0 1 8 4.25V1.5H3.75zm5.75.56v2.19c0 .138.112.25.25.25h2.19L9.5 2.06zM2 1.75C2 .784 2.784 0 3.75 0h5.086c.464 0 .909.184 1.237.513l3.414 3.414c.329.328.513.773.513 1.237v8.086A1.75 1.75 0 0 1 12.25 15h-8.5A1.75 1.75 0 0 1 2 13.25V1.75z"/></svg>' +
+      ICON_FILE +
       '<span class="file-header-name"><span class="dir">' + escapeHtml(dirPath) + '</span><span class="filename">' + escapeHtml(fileName || filePath) + '</span>' +
         '<button type="button" class="file-header-copy-path" aria-label="Copy file path">' + ICON_COPY_PATH + '</button>' +
       '</span>' +
@@ -11196,13 +10586,14 @@
       if (file && file.viewed && section.open) section.open = false;
       section.classList.toggle('viewed', !!(file && file.viewed));
       renderStoryRail();
+      updateStoryMarkButton(page);
     });
     header.appendChild(viewedLabel);
     section.appendChild(header);
 
     if (file) {
       const fileComments = file.comments.filter(function(c) { return c.scope === 'file'; });
-      const fileForm = getFormsForFile(file.path).find(function(f) { return f.scope === 'file'; });
+      const fileForm = getFileComposeForm(file.path);
       if (fileComments.length > 0 || fileForm) {
         const fileCommentsContainer = document.createElement('div');
         fileCommentsContainer.className = 'file-comments';
@@ -11218,15 +10609,36 @@
     const body = document.createElement('div');
     body.className = 'file-body';
     if (built && built.clone.diffHunks.length) {
-      body.appendChild(renderDiffHunks(built.clone));
+      body.appendChild(renderPierreInlineDiff(built.clone));
     } else {
       const empty = document.createElement('div');
       empty.className = 'crit-story-file-group__empty';
-      empty.textContent = file ? 'These hunks are no longer in the diff.' : 'File not loaded.';
+      if (!file) empty.textContent = 'File not loaded.';
+      else if (file.lazy) empty.textContent = 'Loading diff\u2026';
+      else empty.textContent = 'These hunks are no longer in the diff.';
       body.appendChild(empty);
     }
     section.appendChild(body);
     if (built && built.clone) highlightQuotesInSection(section, built.clone);
+
+    if (file && file.lazy) {
+      ensureStoryLazyFile(file).then(function () {
+        if (!section.isConnected) return;
+        const replacement = renderStoryFileGroup(page, filePath, oldStarts, supportReason);
+        replacement.open = section.open;
+        cleanUpStoryDiffs(section);
+        section.replaceWith(replacement);
+        renderMermaidBlocks();
+        rebuildNavList();
+        applyHideResolved();
+        renderStoryRail();
+        updateStoryMarkButton(page);
+      }).catch(function () {
+        const emptyEl = section.querySelector('.crit-story-file-group__empty');
+        if (emptyEl) emptyEl.textContent = 'Failed to load diff.';
+      });
+    }
+
     return section;
   }
 
@@ -11252,11 +10664,13 @@
     const oldSection = view.querySelector('.crit-story-file-group[data-story-file="' + CSS.escape(filePath) + '"]');
     if (!oldSection) return false;
     const replacement = renderStoryFileGroup(page, filePath, page.refsByFile.get(filePath), storySupportReasonForFile(page, filePath));
+    cleanUpStoryDiffs(oldSection);
     oldSection.replaceWith(replacement);
     renderMermaidBlocks();
     rebuildNavList();
     applyHideResolved();
     renderStoryRail();
+    updateStoryMarkButton(page);
     return true;
   }
 
@@ -11277,6 +10691,7 @@
   function renderStory() {
     if (!storyState) return;
     const inner = document.getElementById('storyPaneInner');
+    cleanUpStoryDiffs();
     inner.innerHTML = '';
     if (storyView === 'overview' || !storyPageById(storyView)) {
       storyView = storyPageById(storyView) ? storyView : 'overview';
@@ -11312,7 +10727,9 @@
     storyView = target;
     const hash = target === 'overview' ? '#story' : '#story/' + target;
     if (location.hash !== hash) history.replaceState(null, '', hash);
+    // Close the mobile chapter drawer on navigate; leave desktop collapsed state alone.
     document.body.classList.remove('crit-story-rail-open');
+    syncSidebarToggleAria();
     renderStory();
     resetStoryScroll();
   }
@@ -11340,12 +10757,15 @@
         // a #story hash un-hides (handled in the hashchange listener).
         document.body.classList.remove('crit-story-active');
         document.body.classList.remove('crit-story-rail-open');
+        document.body.classList.remove('crit-story-rail-collapsed');
         document.body.classList.add('crit-story-hidden');
       } else {
         document.body.classList.remove('crit-story-hidden');
         document.body.classList.add('crit-story-active');
         storyFromHash();
         renderStory();
+        syncSidebarToggleVisibility();
+        syncSidebarToggleAria();
       }
     } else {
       storyState = null;
@@ -11353,6 +10773,8 @@
       document.body.classList.remove('crit-story-active');
       document.body.classList.remove('crit-story-hidden');
       document.body.classList.remove('crit-story-rail-open');
+      document.body.classList.remove('crit-story-rail-collapsed');
+      cleanUpStoryDiffs();
       const inner = document.getElementById('storyPaneInner');
       if (inner) inner.innerHTML = '';
       const rail = document.getElementById('storyRail');
@@ -11360,6 +10782,7 @@
     }
     updateStoryViewToggle();
     updateDiffModeToggle();
+    syncSidebarToggleVisibility();
   }
 
   // "Hide story view" is a non-destructive view toggle (Task 7 user-feedback
@@ -11543,23 +10966,21 @@
       }
       case 'story_toggle_list':
         e.preventDefault();
-        document.body.classList.toggle('crit-story-rail-open');
+        setStoryRailCollapsed(!isStoryRailCollapsed(), true);
         return true;
       case 'Escape':
         if (document.body.classList.contains('crit-story-rail-open')) {
-          e.preventDefault(); document.body.classList.remove('crit-story-rail-open'); return true;
+          e.preventDefault(); setStoryRailCollapsed(true, true); return true;
         }
         return false;
     }
     return false;
   }
 
-  // Rail toggle + scrim wiring (safe when elements absent).
+  // Scrim closes the mobile chapter drawer (safe when element absent).
   (function wireStoryChrome() {
-    const toggle = document.getElementById('storyRailToggle');
-    if (toggle) toggle.addEventListener('click', function () { document.body.classList.toggle('crit-story-rail-open'); });
     const scrim = document.getElementById('storyRailScrim');
-    if (scrim) scrim.addEventListener('click', function () { document.body.classList.remove('crit-story-rail-open'); });
+    if (scrim) scrim.addEventListener('click', function () { setStoryRailCollapsed(true, true); });
     const storyViewToggle = document.getElementById('storyViewToggle');
     if (storyViewToggle) {
       storyViewToggle.addEventListener('click', function (e) {
@@ -11628,12 +11049,17 @@
               const locate = function () {
                 const pane = document.getElementById('storyPane');
                 if (!pane || !displayAnchor) return;
-                const el = pane.querySelector('[data-diff-file-path="' + CSS.escape(anchor.filePath) + '"][data-diff-line-num="' + displayAnchor.line + '"][data-diff-side="' + displayAnchor.side + '"]') ||
+                const group = pane.querySelector('.crit-story-file-group[data-story-file="' + CSS.escape(anchor.filePath) + '"]');
+                const el = window.crit.pierreDOM.pierreLineElement(group, displayAnchor.line, displayAnchor.side) ||
                   (side !== 'old' ? pane.querySelector('.line-block[data-file-path="' + CSS.escape(anchor.filePath) + '"][data-end-line="' + anchor.endLine + '"]') : null);
                 if (el) el.scrollIntoView({ behavior: 'smooth', block: 'center' });
               };
               if (navigated) requestAnimationFrame(locate); else locate();
               return Promise.resolve();
+            }
+            if (pierreView && pierreViewActive()) {
+              if (anchor.scope === 'file') return pierreView.scrollToFile(anchor.filePath);
+              return pierreView.scrollToLine(anchor.filePath, anchor.endLine, anchor.side === 'old' ? 'old' : '', 'center');
             }
             const section = document.getElementById('file-section-' + anchor.filePath);
             if (!section) return Promise.resolve();

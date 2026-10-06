@@ -90,7 +90,7 @@ func resolveServeReviewPath(outputDir, planDir, sessionKey string) (string, erro
 	switch {
 	case outputDir != "":
 		// --output / config output is a crit data root (like ~/.crit).
-		return reviewpath.IdentityUnderDataRoot(outputDir, sessionKey)
+		return reviewpath.Identity(outputDir, sessionKey)
 	case planDir != "":
 		abs, err := serveAbsPath(planDir)
 		if err != nil {
@@ -202,8 +202,13 @@ func runServe(args []string) {
 
 	ctx, stop := signal.NotifyContext(context.Background(), shutdownSignals()...)
 	defer stop()
+	// A separate cancel keeps the signal handlers registered when
+	// /api/shutdown starts the shutdown; calling stop would unregister them.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 
 	srv.SetShutdownCtx(ctx)
+	srv.SetStopFunc(cancel)
 
 	go func() {
 		if err := httpServer.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -271,6 +276,7 @@ func runServe(args []string) {
 		sess.CLIArgs = sc.Files
 	}
 	sess.SessionKey = key
+	sess.CWD = cwd
 
 	checkStaleIntegrations(sc, srv, cwd)
 

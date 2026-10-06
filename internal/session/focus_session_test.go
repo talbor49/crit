@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -336,6 +338,59 @@ func TestGetFileSnapshot_RangeLazy_UsesHeadSHANotWorkingTree(t *testing.T) {
 	}
 }
 
+// Lazy range files that are submodule gitlinks (mode 160000) must load as
+// empty content, not fail with "not found". Matches the eager-load behavior
+// fixed for PRs with fewer changed files.
+func TestGetFileSnapshot_RangeLazy_SubmoduleGitlink(t *testing.T) {
+	dir := initTestRepo(t)
+	base := gitT(t, dir, "rev-parse", "HEAD")
+
+	// Create threshold eager files, then a submodule gitlink as the first lazy file.
+	for i := 0; i < lazyFileThreshold; i++ {
+		name := fmt.Sprintf("doc%02d.md", i)
+		writeFile(t, filepath.Join(dir, name), fmt.Sprintf("# committed %d\n", i))
+	}
+	const lazyPath = "submodule"
+	const fakeSubmoduleCommit = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
+	writeFile(t, filepath.Join(dir, lazyPath), "") // working tree placeholder
+	gitT(t, dir, "add", ".")
+	gitT(t, dir, "update-index", "--add", "--cacheinfo", "160000,"+fakeSubmoduleCommit+","+lazyPath)
+	gitT(t, dir, "commit", "-m", "add docs and gitlink")
+	head := gitT(t, dir, "rev-parse", "HEAD")
+
+	s := &Session{
+		RepoRoot:  dir,
+		OutputDir: dir,
+		VCS:       &vcs.GitVCS{},
+	}
+	if err := s.SetFocus(Focus{Kind: FocusRange, BaseSHA: base, HeadSHA: head, DiffScope: DiffScopeLayer}); err != nil {
+		t.Fatal(err)
+	}
+
+	var lazyFile *FileEntry
+	for _, f := range s.Files {
+		if f.Path == lazyPath {
+			lazyFile = f
+			break
+		}
+	}
+	if lazyFile == nil || !lazyFile.Lazy {
+		t.Fatalf("expected %s to be lazy, got %+v", lazyPath, lazyFile)
+	}
+
+	snap, ok := s.GetFileSnapshot(lazyPath)
+	if !ok {
+		t.Fatalf("GetFileSnapshot failed; loadErr=%v", lazyFile.loadErr)
+	}
+	content, _ := snap["content"].(string)
+	if content != "" {
+		t.Errorf("expected empty content for gitlink, got %q", content)
+	}
+	if lazyFile.Lazy {
+		t.Fatal("file should no longer be lazy after GetFileSnapshot")
+	}
+}
+
 // Lazy range modified files must load between-SHA diffs, not working-tree diffs.
 func TestGetFileDiffSnapshot_RangeLazy_UsesBetweenSHADiff(t *testing.T) {
 	dir := initTestRepo(t)
@@ -398,13 +453,15 @@ func TestGetFileDiffSnapshot_RangeLazy_UsesBetweenSHADiff(t *testing.T) {
 	if len(hunks) == 0 {
 		t.Fatal("expected between-SHA hunks for modified lazy file")
 	}
-	joined := ""
+	var sb strings.Builder
 	for _, h := range hunks {
 		for _, l := range h.Lines {
-			joined += l.Content + "\n"
+			sb.WriteString(l.Content)
+			sb.WriteByte('\n')
 		}
 	}
-	if !strings.Contains(joined, "head "+fmt.Sprint(lazyFileThreshold)) {
+	joined := sb.String()
+	if !strings.Contains(joined, "head "+strconv.Itoa(lazyFileThreshold)) {
 		t.Fatalf("hunks missing HeadSHA content; got %q", joined)
 	}
 	if strings.Contains(joined, "dirty") || strings.Contains(joined, "entirely different") {
@@ -524,6 +581,68 @@ func TestEnsureFileLoaded_WorkingTreeLazy(t *testing.T) {
 	}
 	if len(fe.DiffHunks) == 0 {
 		t.Fatal("expected unified new-file hunks for added lazy file")
+	}
+}
+
+// A lazy load and the debounced WriteFiles path both touch a FileEntry's
+// Content/FileHash/DiffHunks/Lazy fields, which is the live daemon state where
+// an /api/file request loads a file while a write timer is armed. Under -race
+// this fails unless both sides go through s.mu.
+func TestEnsureFileLoaded_ConcurrentWithWriteFiles(t *testing.T) {
+	dir := initTestRepo(t)
+
+	var entries []*FileEntry
+	for i := 0; i < 8; i++ {
+		name := fmt.Sprintf("lazy%03d.md", i)
+		writeFile(t, filepath.Join(dir, name), fmt.Sprintf("# lazy %d\n", i))
+		entries = append(entries, &FileEntry{
+			Path:     name,
+			AbsPath:  filepath.Join(dir, name),
+			Status:   "added",
+			FileType: "markdown",
+			Lazy:     true,
+		})
+	}
+	gitT(t, dir, "add", ".")
+	gitT(t, dir, "commit", "-m", "add lazy docs")
+	base := gitT(t, dir, "rev-parse", "HEAD")
+
+	s := &Session{
+		Mode:      "git",
+		RepoRoot:  dir,
+		OutputDir: dir,
+		BaseRef:   base,
+		Focus:     Focus{Kind: FocusWorkingTree, BaseRef: base},
+		VCS:       &vcs.GitVCS{},
+		Files:     entries,
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 50; i++ {
+			s.WriteFiles()
+		}
+	}()
+	for _, fe := range entries {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := s.ensureFileLoaded(fe); err != nil {
+				t.Errorf("ensureFileLoaded(%s): %v", fe.Path, err)
+			}
+		}()
+	}
+	wg.Wait()
+
+	for _, fe := range entries {
+		if fe.Lazy {
+			t.Fatalf("%s still lazy after load", fe.Path)
+		}
+		if fe.Content == "" {
+			t.Fatalf("%s content empty after load", fe.Path)
+		}
 	}
 }
 
@@ -751,3 +870,178 @@ func TestBuildFilesForWorkingTree_NumstatWarn(t *testing.T) {
 		t.Fatalf("stderr = %q, want numstat warning", stderr)
 	}
 }
+
+// TestSetFocus_CanonicalizesBranchRefsToFullSHAs locks the going-forward fix for
+// stacked-PR comment visibility: range focus used to keep branch names in
+// BaseSHA/HeadSHA (from --range parent..feature or early stack payloads), so
+// focusKeyFor stamped comments as range:branch..branch. A later SetFocus with
+// resolved OIDs produced a different focus_key and hid those comments with no
+// hidden_unresolved signal. SetFocus must rewrite refs to full commit OIDs
+// before storing Focus so stamps stay stable across stack navigation.
+func TestSetFocus_CanonicalizesBranchRefsToFullSHAs(t *testing.T) {
+	dir := initTestRepo(t)
+	base := gitT(t, dir, "rev-parse", "HEAD")
+	gitT(t, dir, "branch", "parent")
+	gitT(t, dir, "checkout", "-b", "feature")
+	commitAt(t, dir, "added.txt", "hello\n", "add file")
+	head := gitT(t, dir, "rev-parse", "HEAD")
+
+	s := &Session{
+		RepoRoot:  dir,
+		OutputDir: dir,
+		VCS:       &vcs.GitVCS{},
+		Branch:    "feature",
+	}
+	t.Cleanup(func() { quiesceSession(t, s) })
+
+	if err := s.SetFocus(Focus{
+		Kind:      FocusRange,
+		BaseSHA:   "parent",
+		HeadSHA:   "feature",
+		DiffScope: DiffScopeLayer,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if s.Focus.BaseSHA != base {
+		t.Fatalf("BaseSHA = %q, want full OID %q", s.Focus.BaseSHA, base)
+	}
+	if s.Focus.HeadSHA != head {
+		t.Fatalf("HeadSHA = %q, want full OID %q", s.Focus.HeadSHA, head)
+	}
+
+	c, ok := s.AddComment("added.txt", 1, 1, "RIGHT", "keep me visible", "", "reviewer", "u1")
+	if !ok {
+		t.Fatal("AddComment failed")
+	}
+	wantKey := fmt.Sprintf("range:%s..%s", base, head)
+	if c.FocusKey != wantKey {
+		t.Fatalf("FocusKey = %q, want %q", c.FocusKey, wantKey)
+	}
+
+	// Simulate stack-popover re-entry with OID form of the same tips.
+	if err := s.SetFocus(Focus{
+		Kind:      FocusRange,
+		BaseSHA:   base,
+		HeadSHA:   head,
+		DiffScope: DiffScopeLayer,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var got *FileEntry
+	for _, f := range s.Files {
+		if f.Path == "added.txt" {
+			got = f
+			break
+		}
+	}
+	if got == nil {
+		t.Fatal("added.txt missing after OID SetFocus")
+	}
+	visible := 0
+	for _, comment := range got.Comments {
+		if visibleInFocus(comment, s.Focus) {
+			visible++
+		}
+	}
+	if visible != 1 {
+		t.Fatalf("visible comments after OID re-focus = %d (comments=%+v); want 1", visible, got.Comments)
+	}
+}
+
+// TestSetFocus_ExpandsShortSHAsToFullOIDs ensures abbreviated SHAs also
+// canonicalize so focus keys never mix short and full forms.
+func TestSetFocus_ExpandsShortSHAsToFullOIDs(t *testing.T) {
+	dir := initTestRepo(t)
+	base := gitT(t, dir, "rev-parse", "HEAD")
+	commitAt(t, dir, "added.txt", "y\n", "add y")
+	head := gitT(t, dir, "rev-parse", "HEAD")
+
+	s := &Session{RepoRoot: dir, OutputDir: dir, VCS: &vcs.GitVCS{}}
+	t.Cleanup(func() { quiesceSession(t, s) })
+
+	if err := s.SetFocus(Focus{
+		Kind:      FocusRange,
+		BaseSHA:   base[:7],
+		HeadSHA:   head[:7],
+		DiffScope: DiffScopeLayer,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if s.Focus.BaseSHA != base || s.Focus.HeadSHA != head {
+		t.Fatalf("Focus SHAs = %s..%s, want %s..%s", s.Focus.BaseSHA, s.Focus.HeadSHA, base, head)
+	}
+}
+
+func TestCanonicalizeFocusSHAs_RemoteAndNilNoops(t *testing.T) {
+	f := Focus{Kind: FocusRange, BaseSHA: "parent", HeadSHA: "feature", DiffScope: DiffScopeLayer}
+	if err := canonicalizeFocusSHAs(&f, &vcs.GitVCS{}, t.TempDir(), true); err != nil {
+		t.Fatal(err)
+	}
+	if f.BaseSHA != "parent" || f.HeadSHA != "feature" {
+		t.Fatalf("remoteFiles should leave symbolic refs alone: %+v", f)
+	}
+	if err := canonicalizeFocusSHAs(nil, &vcs.GitVCS{}, t.TempDir(), false); err != nil {
+		t.Fatal(err)
+	}
+	wt := Focus{Kind: FocusWorkingTree}
+	if err := canonicalizeFocusSHAs(&wt, &vcs.GitVCS{}, t.TempDir(), false); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCanonicalizeFocusSHAs_DefaultSHAAndErrors(t *testing.T) {
+	dir := initTestRepo(t)
+	main := gitT(t, dir, "rev-parse", "HEAD")
+	gitT(t, dir, "checkout", "-b", "feature")
+	commitAt(t, dir, "f.txt", "x\n", "add")
+	head := gitT(t, dir, "rev-parse", "HEAD")
+	base := main
+
+	f := Focus{
+		Kind: FocusRange, BaseSHA: base, HeadSHA: head,
+		DefaultSHA: "main", DiffScope: DiffScopeFullStack,
+	}
+	if err := canonicalizeFocusSHAs(&f, &vcs.GitVCS{}, dir, false); err != nil {
+		t.Fatal(err)
+	}
+	if f.DefaultSHA != main {
+		t.Fatalf("DefaultSHA = %q, want %q", f.DefaultSHA, main)
+	}
+
+	bad := Focus{Kind: FocusRange, BaseSHA: "missing-base", HeadSHA: head, DiffScope: DiffScopeLayer}
+	if err := canonicalizeFocusSHAs(&bad, &vcs.GitVCS{}, dir, false); err == nil {
+		t.Fatal("expected base resolve error")
+	}
+	badHead := Focus{Kind: FocusRange, BaseSHA: base, HeadSHA: "missing-head", DiffScope: DiffScopeLayer}
+	if err := canonicalizeFocusSHAs(&badHead, &vcs.GitVCS{}, dir, false); err == nil {
+		t.Fatal("expected head resolve error")
+	}
+	badDef := Focus{
+		Kind: FocusRange, BaseSHA: base, HeadSHA: head,
+		DefaultSHA: "missing-default", DiffScope: DiffScopeFullStack,
+	}
+	if err := canonicalizeFocusSHAs(&badDef, &vcs.GitVCS{}, dir, false); err == nil {
+		t.Fatal("expected default resolve error")
+	}
+}
+
+func TestSetFocus_CanonicalizeErrorSurfaces(t *testing.T) {
+	dir := initTestRepo(t)
+	// HasObject says yes; ResolveCommitOID rejects Name "hg".
+	v := &canonicalizeFailVCS{}
+	s := &Session{RepoRoot: dir, OutputDir: dir, VCS: v}
+	t.Cleanup(func() { quiesceSession(t, s) })
+	err := s.SetFocus(Focus{
+		Kind: FocusRange, BaseSHA: "a", HeadSHA: "b", DiffScope: DiffScopeLayer,
+	})
+	if err == nil || !strings.Contains(err.Error(), "canonicalizing") {
+		t.Fatalf("got %v, want canonicalizing error", err)
+	}
+}
+
+// canonicalizeFailVCS pretends objects exist so validateFocusSHAs passes, but
+// ResolveCommitOID rejects its Name ("hg").
+type canonicalizeFailVCS struct{ vcs.GitVCS }
+
+func (c *canonicalizeFailVCS) Name() string               { return "hg" }
+func (c *canonicalizeFailVCS) HasObject(_, _ string) bool { return true }

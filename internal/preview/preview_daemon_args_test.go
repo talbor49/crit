@@ -1,6 +1,7 @@
 package preview
 
 import (
+	"os"
 	"testing"
 
 	"github.com/tomasz-tomczyk/crit/internal/config"
@@ -27,4 +28,23 @@ func TestBuildPreviewStartArgs_PublicURL(t *testing.T) {
 	if len(fromCfg) != 4 || fromCfg[2] != "--public-url" || fromCfg[3] != "https://config.ts.net" {
 		t.Fatalf("config public-url: got %v", fromCfg)
 	}
+}
+
+func unsetEnvForTest(t *testing.T, key string) {
+	t.Helper()
+	old, existed := os.LookupEnv(key)
+	if err := os.Unsetenv(key); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if existed {
+			if err := os.Setenv(key, old); err != nil {
+				t.Errorf("restore %s: %v", key, err)
+			}
+		} else {
+			if err := os.Unsetenv(key); err != nil {
+				t.Errorf("restore %s: %v", key, err)
+			}
+		}
+	})
 }

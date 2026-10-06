@@ -1,19 +1,26 @@
 {
+  "name": "crit",
   "private": true,
   "dependencies": {
-    "@highlightjs/cdn-assets": "^11.11.1",
-    "@sanity/diff-match-patch": "^3.2.0",
-    "highlightjs-heex": "^1.0.1",
-    "markdown-it": "^15.0.0",
-    "mermaid": "^11.16.1"
+    "@pierre/diffs": "1.5.1",
+    "@sanity/diff-match-patch": "3.2.1",
+    "dompurify": "3.4.15",
+    "markdown-it": "15.0.2",
+    "mermaid": "11.17.2"
   },
   "scripts": {
-    "update-deps": "bun run copy-deps.js",
-    "test:frontend": "node web/__tests__/markdown-patch.test.mjs && node web/__tests__/crit-diff-renderer.test.js && node web/test-diff-render.mjs"
+    "update-deps": "node copy-deps.js",
+    "record-assets": "node scripts/record-vendored-assets.mjs",
+    "verify-assets": "node scripts/verify-vendored-assets.mjs",
+    "verify-assets:installed": "node scripts/verify-vendored-assets.mjs --installed",
+    "verify-assets:npm": "node scripts/verify-vendored-assets.mjs --npm",
+    "test:frontend": "node --test web/__tests__/*.test.js",
+    "test:perf": "node --test web/__tests__/perf/*.perf.test.mjs"
   },
   "devDependencies": {
-    "esbuild": "^0.28.1",
-    "eslint": "^10.8.0",
-    "stylelint": "^17.14.1"
+    "esbuild": "0.28.2",
+    "eslint": "10.11.0",
+    "shiki": "4.4.3",
+    "stylelint": "17.15.0"
   }
 }

@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -53,6 +54,11 @@ func newTestServer(t *testing.T) (*Server, *Session) {
 		},
 	}
 	session.InitTestChannels()
+	// AddComment/AddReply arm a 200ms debounced disk write to RepoRoot/.crit.
+	// Quiesce before t.TempDir's cleanup so a delayed WriteFiles doesn't race
+	// with RemoveAll — on Windows that manifests as "directory is not empty"
+	// (seen on TestRunAgentCmd_IDCollisionPrefersFileComment in unit-windows).
+	t.Cleanup(session.QuiesceForTest)
 
 	s, err := NewServer(session, frontendFS, "", "test", 0, "")
 	if err != nil {
@@ -61,6 +67,58 @@ func newTestServer(t *testing.T) (*Server, *Session) {
 	s.projectDir = dir
 	s.homeDir = t.TempDir()
 	return s, session
+}
+
+func waitForSubscriberCount(t *testing.T, session *Session, want int) {
+	t.Helper()
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
+	timer := time.NewTimer(time.Second)
+	defer timer.Stop()
+	for {
+		if got := session.SubscriberCountForTest(); got == want {
+			return
+		}
+		select {
+		case <-ticker.C:
+		case <-timer.C:
+			t.Fatalf("subscriber count = %d, want %d", session.SubscriberCountForTest(), want)
+		}
+	}
+}
+
+type notifyingResponseRecorder struct {
+	*httptest.ResponseRecorder
+	writes chan string
+}
+
+func newNotifyingResponseRecorder() *notifyingResponseRecorder {
+	return &notifyingResponseRecorder{
+		ResponseRecorder: httptest.NewRecorder(),
+		writes:           make(chan string, 4),
+	}
+}
+
+func (w *notifyingResponseRecorder) Write(p []byte) (int, error) {
+	n, err := w.ResponseRecorder.Write(p)
+	w.writes <- string(p)
+	return n, err
+}
+
+func (w *notifyingResponseRecorder) waitForWrite(t *testing.T, want string) {
+	t.Helper()
+	timer := time.NewTimer(time.Second)
+	defer timer.Stop()
+	for {
+		select {
+		case got := <-w.writes:
+			if strings.Contains(got, want) {
+				return
+			}
+		case <-timer.C:
+			t.Fatalf("response never wrote %q", want)
+		}
+	}
 }
 
 func TestGetSession(t *testing.T) {
@@ -427,6 +485,9 @@ func TestPostFileComment(t *testing.T) {
 
 	if w.Code != 201 {
 		t.Fatalf("status = %d, body = %s", w.Code, w.Body.String())
+	}
+	if ct := w.Result().Header.Get("Content-Type"); ct != "application/json" {
+		t.Errorf("committed Content-Type = %q, want application/json", ct)
 	}
 	var c Comment
 	if err := json.Unmarshal(w.Body.Bytes(), &c); err != nil {
@@ -848,7 +909,7 @@ func TestReviewCycle_ApproveReturnsEmptyPrompt(t *testing.T) {
 		done <- w
 	}()
 
-	time.Sleep(50 * time.Millisecond)
+	waitForSubscriberCount(t, session, 1)
 
 	// Trigger finish with no comments (approve)
 	finishReq := httptest.NewRequest("POST", "/api/finish", nil)
@@ -884,7 +945,7 @@ func TestReviewCycle_UnresolvedReturnsPrompt(t *testing.T) {
 		done <- w
 	}()
 
-	time.Sleep(50 * time.Millisecond)
+	waitForSubscriberCount(t, session, 1)
 
 	finishReq := httptest.NewRequest("POST", "/api/finish", nil)
 	s.ServeHTTP(httptest.NewRecorder(), finishReq)
@@ -929,7 +990,7 @@ func TestReviewCycle_NextCommand(t *testing.T) {
 				done <- w
 			}()
 
-			time.Sleep(50 * time.Millisecond)
+			waitForSubscriberCount(t, session, 1)
 
 			finishReq := httptest.NewRequest("POST", "/api/finish", nil)
 			s.ServeHTTP(httptest.NewRecorder(), finishReq)
@@ -1058,6 +1119,24 @@ func TestHandleFiles_MethodNotAllowed(t *testing.T) {
 	}
 }
 
+func TestApiConfig_DefaultMarkdownView(t *testing.T) {
+	s, _ := newTestServer(t)
+	s.cfg.DefaultMarkdownView = "document"
+	req := httptest.NewRequest("GET", "/api/config", nil)
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, req)
+	if w.Code != 200 {
+		t.Fatalf("status = %d", w.Code)
+	}
+	var body map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if body["default_markdown_view"] != "document" {
+		t.Errorf("got default_markdown_view=%v, want document", body["default_markdown_view"])
+	}
+}
+
 func TestAPICodeFonts_CachesCodeFontDiscovery(t *testing.T) {
 	s, _ := newTestServer(t)
 	calls := 0
@@ -1176,6 +1255,9 @@ func TestGetConfig(t *testing.T) {
 	}
 	if resp["latest_version"] != "" {
 		t.Errorf("latest_version should be empty before update check, got %v", resp["latest_version"])
+	}
+	if resp["installation_source"] == "" {
+		t.Error("installation_source should always be present")
 	}
 }
 
@@ -1678,7 +1760,7 @@ func TestWaitForEventReturnsOnFinish(t *testing.T) {
 		close(done)
 	}()
 
-	time.Sleep(50 * time.Millisecond)
+	waitForSubscriberCount(t, session, 1)
 
 	finishReq := httptest.NewRequest(http.MethodPost, "/api/finish", nil)
 	finishW := httptest.NewRecorder()
@@ -1703,23 +1785,36 @@ func TestWaitForEventIgnoresOtherEvents(t *testing.T) {
 	srv, session := newTestServer(t)
 	session.AddComment(session.Files[0].Path, 1, 1, "", "test", "", "", "")
 
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var resp *httptest.ResponseRecorder
 	done := make(chan struct{})
 	go func() {
-		req := httptest.NewRequest(http.MethodGet, "/api/wait-for-event", nil)
-		w := httptest.NewRecorder()
-		srv.ServeHTTP(w, req)
+		req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/api/wait-for-event", nil)
+		resp = httptest.NewRecorder()
+		srv.ServeHTTP(resp, req)
 		close(done)
 	}()
 
-	time.Sleep(50 * time.Millisecond)
+	waitForSubscriberCount(t, session, 1)
 
 	session.Notify(SSEEvent{Type: "comments-changed"})
-
+	session.Notify(SSEEvent{Type: "finish"})
 	select {
 	case <-done:
-		t.Fatal("long-poll should not return on comments-changed event")
-	case <-time.After(200 * time.Millisecond):
-		// Good — still blocking
+		if resp.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200", resp.Code)
+		}
+		var event SSEEvent
+		if err := json.NewDecoder(resp.Body).Decode(&event); err != nil {
+			t.Fatal(err)
+		}
+		if event.Type != "finish" {
+			t.Fatalf("event type = %q, want finish", event.Type)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("long-poll did not return after finish event")
 	}
 }
 
@@ -1913,6 +2008,16 @@ func TestHealthEndpoint(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Errorf("GET /api/health: got %d, want 200", w.Code)
 	}
+	var resp map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode health response: %v", err)
+	}
+	if resp["status"] != "ok" {
+		t.Errorf("status = %v, want ok", resp["status"])
+	}
+	if resp["api_version"] != float64(APIVersion) {
+		t.Errorf("api_version = %v, want %d", resp["api_version"], APIVersion)
+	}
 }
 
 // Regression: /api/review-cycle is POST-only. The frontend used to GET it
@@ -1942,16 +2047,19 @@ func TestReviewCycleFirstRound(t *testing.T) {
 		done <- w.Code
 	}()
 
-	// Give the handler time to start blocking
-	time.Sleep(50 * time.Millisecond)
+	waitForSubscriberCount(t, session, 1)
 
 	// Simulate user clicking "Finish Review"
 	session.WriteFiles()
 	session.Notify(SSEEvent{Type: "finish", Content: "test feedback"})
 
-	code := <-done
-	if code != http.StatusOK {
-		t.Errorf("POST /api/review-cycle: got %d, want 200", code)
+	select {
+	case code := <-done:
+		if code != http.StatusOK {
+			t.Errorf("POST /api/review-cycle: got %d, want 200", code)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("review-cycle did not return after finish event")
 	}
 }
 
@@ -3002,25 +3110,49 @@ func TestHandleEvents_MethodNotAllowed(t *testing.T) {
 	}
 }
 
-func TestHandleEvents_SSEHeaders(t *testing.T) {
+func TestHandleEvents_ReturnsAfterServerShutdown(t *testing.T) {
 	srv, session := newTestServer(t)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	req := httptest.NewRequest("GET", "/api/events", nil).WithContext(ctx)
-	w := httptest.NewRecorder()
-
+	req := httptest.NewRequest(http.MethodGet, "/api/events", nil)
+	w := newNotifyingResponseRecorder()
 	done := make(chan struct{})
 	go func() {
 		srv.ServeHTTP(w, req)
 		close(done)
 	}()
 
-	// Send an event then cancel.
-	time.Sleep(50 * time.Millisecond)
+	waitForSubscriberCount(t, session, 1)
+	session.Notify(SSEEvent{Type: "server-shutdown"})
+	w.waitForWrite(t, "event: server-shutdown")
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("SSE handler kept the stream open after server-shutdown")
+	}
+}
+
+func TestHandleEvents_SSEHeaders(t *testing.T) {
+	srv, session := newTestServer(t)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	req := httptest.NewRequest(http.MethodGet, "/api/events", nil).WithContext(ctx)
+	w := newNotifyingResponseRecorder()
+	done := make(chan struct{})
+	go func() {
+		srv.ServeHTTP(w, req)
+		close(done)
+	}()
+
+	waitForSubscriberCount(t, session, 1)
 	session.Notify(SSEEvent{Type: "comments-changed"})
-	time.Sleep(50 * time.Millisecond)
+	w.waitForWrite(t, "event: comments-changed")
 	cancel()
-	<-done
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("SSE handler did not stop after request cancellation")
+	}
 
 	// Verify SSE headers.
 	ct := w.Header().Get("Content-Type")
@@ -3515,6 +3647,9 @@ func TestHandleHealth_WithBrowserClients(t *testing.T) {
 	if resp["browser_clients"] != true {
 		t.Errorf("browser_clients = %v, want true", resp["browser_clients"])
 	}
+	if resp["api_version"] != float64(APIVersion) {
+		t.Errorf("api_version = %v, want %d", resp["api_version"], APIVersion)
+	}
 }
 
 func TestHandleHealth_MethodNotAllowed(t *testing.T) {
@@ -3524,6 +3659,104 @@ func TestHandleHealth_MethodNotAllowed(t *testing.T) {
 	srv.ServeHTTP(w, req)
 	if w.Code != 405 {
 		t.Errorf("status = %d, want 405", w.Code)
+	}
+}
+
+func TestHandleShutdown(t *testing.T) {
+	pid := strconv.Itoa(os.Getpid())
+	tests := []struct {
+		name        string
+		method      string
+		query       string
+		headers     map[string]string
+		notReady    bool
+		withStop    bool
+		wantCode    int
+		wantStopped bool
+	}{
+		{name: "CLI request stops the daemon", method: "POST", query: "pid=" + pid, withStop: true, wantCode: http.StatusOK, wantStopped: true},
+		{name: "GET is not allowed", method: "GET", query: "pid=" + pid, withStop: true, wantCode: http.StatusMethodNotAllowed},
+		{name: "no stop func wired", method: "POST", query: "pid=" + pid, wantCode: http.StatusServiceUnavailable},
+		{name: "missing pid", method: "POST", withStop: true, wantCode: http.StatusConflict},
+		{name: "pid of another daemon", method: "POST", query: "pid=1", withStop: true, wantCode: http.StatusConflict},
+		{name: "still initialising", method: "POST", query: "pid=" + pid, notReady: true, withStop: true, wantCode: http.StatusServiceUnavailable},
+		{name: "pid of another daemon while initialising", method: "POST", query: "pid=1", notReady: true, withStop: true, wantCode: http.StatusConflict},
+		{name: "cross-site browser request", method: "POST", query: "pid=" + pid, headers: map[string]string{"Sec-Fetch-Site": "cross-site"}, withStop: true, wantCode: http.StatusForbidden},
+		{name: "same-origin page script", method: "POST", query: "pid=" + pid, headers: map[string]string{"Sec-Fetch-Site": "same-origin"}, withStop: true, wantCode: http.StatusForbidden},
+		{name: "request with Origin", method: "POST", query: "pid=" + pid, headers: map[string]string{"Origin": "http://localhost"}, withStop: true, wantCode: http.StatusForbidden},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var srv *Server
+			if tt.notReady {
+				var err error
+				if srv, err = NewServer(nil, frontendFS, "", "test", 0, ""); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				srv, _ = newTestServer(t)
+			}
+			stopped := false
+			if tt.withStop {
+				srv.SetStopFunc(func() { stopped = true })
+			}
+			req := httptest.NewRequest(tt.method, "/api/shutdown?"+tt.query, nil)
+			for k, v := range tt.headers {
+				req.Header.Set(k, v)
+			}
+			w := httptest.NewRecorder()
+			srv.ServeHTTP(w, req)
+			if w.Code != tt.wantCode {
+				t.Errorf("status = %d, want %d", w.Code, tt.wantCode)
+			}
+			if stopped != tt.wantStopped {
+				t.Errorf("stopped = %v, want %v", stopped, tt.wantStopped)
+			}
+			if tt.wantStopped && !strings.Contains(w.Body.String(), `"stopping"`) {
+				t.Errorf("body = %q, want status stopping", w.Body.String())
+			}
+		})
+	}
+}
+
+// flushOrderRecorder records whether the response was flushed before any
+// event reached the subscribed channel.
+type flushOrderRecorder struct {
+	*httptest.ResponseRecorder
+	events             chan SSEEvent
+	flushedBeforeEvent bool
+}
+
+func (r *flushOrderRecorder) Flush() {
+	if len(r.events) == 0 {
+		r.flushedBeforeEvent = true
+	}
+	r.ResponseRecorder.Flush()
+}
+
+func TestHandleFinish_ResponseCompleteBeforeFinishEvent(t *testing.T) {
+	srv, sess := newTestServer(t)
+	ch := sess.Subscribe()
+	defer sess.Unsubscribe(ch)
+
+	w := &flushOrderRecorder{ResponseRecorder: httptest.NewRecorder(), events: ch}
+	srv.ServeHTTP(w, httptest.NewRequest("POST", "/api/finish", nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", w.Code)
+	}
+	if !w.flushedBeforeEvent {
+		t.Error("the finish response must be flushed before the finish event, which may stop the daemon")
+	}
+	if got, want := w.Header().Get("Content-Length"), strconv.Itoa(w.Body.Len()); got != want {
+		t.Errorf("Content-Length = %q, want %q so the response is complete on its own", got, want)
+	}
+	select {
+	case ev := <-ch:
+		if ev.Type != "finish" {
+			t.Errorf("event = %q, want finish", ev.Type)
+		}
+	default:
+		t.Error("no finish event was sent")
 	}
 }
 
@@ -3635,6 +3868,53 @@ func TestHandleFinish_MethodNotAllowed(t *testing.T) {
 	srv.ServeHTTP(w, req)
 	if w.Code != 405 {
 		t.Errorf("status = %d, want 405", w.Code)
+	}
+}
+
+func TestHandleFinish_CloseOnApproveAfterMs_IncludedWhenSet(t *testing.T) {
+	srv, _ := newTestServer(t)
+	ms := 2500
+	srv.cfg = Config{CloseOnApproveAfterMs: &ms}
+
+	req := httptest.NewRequest("POST", "/api/finish", nil)
+	w := httptest.NewRecorder()
+	srv.ServeHTTP(w, req)
+
+	if w.Code != 200 {
+		t.Fatalf("status = %d, body = %s", w.Code, w.Body.String())
+	}
+	var resp map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp["approved"] != true {
+		t.Errorf("approved = %v, want true", resp["approved"])
+	}
+	got, ok := resp["close_on_approve_after_ms"].(float64)
+	if !ok || int(got) != 2500 {
+		t.Errorf("close_on_approve_after_ms = %v, want 2500", resp["close_on_approve_after_ms"])
+	}
+}
+
+func TestHandleFinish_CloseOnApproveAfterMs_OmittedWhenUnset(t *testing.T) {
+	srv, _ := newTestServer(t)
+
+	req := httptest.NewRequest("POST", "/api/finish", nil)
+	w := httptest.NewRecorder()
+	srv.ServeHTTP(w, req)
+
+	if w.Code != 200 {
+		t.Fatalf("status = %d, body = %s", w.Code, w.Body.String())
+	}
+	var resp map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp["approved"] != true {
+		t.Errorf("approved = %v, want true", resp["approved"])
+	}
+	if _, ok := resp["close_on_approve_after_ms"]; ok {
+		t.Errorf("close_on_approve_after_ms = %v, want omitted when unset", resp["close_on_approve_after_ms"])
 	}
 }
 
@@ -3782,16 +4062,6 @@ func TestHandleReviewComments_POST_InvalidJSON(t *testing.T) {
 	}
 }
 
-func TestHandleReviewComments_MethodNotAllowed(t *testing.T) {
-	srv, _ := newTestServer(t)
-	req := httptest.NewRequest("PUT", "/api/comments", nil)
-	w := httptest.NewRecorder()
-	srv.ServeHTTP(w, req)
-	if w.Code != 405 {
-		t.Errorf("status = %d, want 405", w.Code)
-	}
-}
-
 // --- handleCommentByID additional tests ---
 
 func TestHandleCommentByID_EmptyID(t *testing.T) {
@@ -3881,16 +4151,6 @@ func TestHandleSession_WithCommit(t *testing.T) {
 	}
 	if len(files) == 0 {
 		t.Error("expected files when scoped to specific commit")
-	}
-}
-
-func TestHandleSession_MethodNotAllowed(t *testing.T) {
-	srv, _ := newTestServer(t)
-	req := httptest.NewRequest("POST", "/api/session", nil)
-	w := httptest.NewRecorder()
-	srv.ServeHTTP(w, req)
-	if w.Code != 405 {
-		t.Errorf("status = %d, want 405", w.Code)
 	}
 }
 
@@ -4102,6 +4362,9 @@ func TestHandleFileComments_AcceptsDOMAnchor_AutoRegistersRoute(t *testing.T) {
 	if w.Code != http.StatusCreated {
 		t.Fatalf("status = %d, body = %s", w.Code, w.Body.String())
 	}
+	if ct := w.Result().Header.Get("Content-Type"); ct != "application/json" {
+		t.Errorf("committed Content-Type = %q, want application/json", ct)
+	}
 	var c Comment
 	json.NewDecoder(w.Body).Decode(&c)
 	if c.DOMAnchor == nil {
@@ -4272,19 +4535,8 @@ func TestSSE_LiveRoundStart_Broadcasts(t *testing.T) {
 		t.Fatalf("initial frame: %v", err)
 	}
 
-	// Wait briefly for the server to register the subscriber, then fire.
-	deadline := time.Now().Add(500 * time.Millisecond)
-	for time.Now().Before(deadline) {
-		// subscribers is guarded by subMu (not the session-state mu) — see
-		// Subscribe/Unsubscribe/notify in session.go. Reading it under the
-		// wrong mutex would race with Subscribe; the race detector would
-		// flag it even though both are sync.Mutex.
-		n := session.SubscriberCountForTest()
-		if n > 0 {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	// Wait for the server to register the subscriber before firing the event.
+	waitForSubscriberCount(t, session, 1)
 	session.FireOnLiveRoundStart(1, 2)
 
 	// Read until we see the live-round-start event.
@@ -4563,5 +4815,21 @@ func TestHandleFileCommentsGitHubID(t *testing.T) {
 	body := w.Body.String()
 	if !strings.Contains(body, `"github_id":12345`) {
 		t.Errorf("response missing github_id field:\n%s", body)
+	}
+}
+
+func TestThemesPage_ServedWithoutSession(t *testing.T) {
+	s, err := NewServer(nil, frontendFS, "", "test", 0, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest("GET", "/themes", nil)
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("GET /themes = %d, want 200", w.Code)
+	}
+	if !strings.Contains(w.Body.String(), "crit-theme-preview.js") {
+		t.Errorf("GET /themes did not serve the theme preview page")
 	}
 }

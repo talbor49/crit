@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -67,38 +68,6 @@ type Focus struct {
 	IsStacked         bool      `json:"is_stacked,omitempty"`
 }
 
-// UnmarshalJSON is a backward-compatibility boundary. Canonical payloads use
-// Forge + ChangeNumber; older sessions and clients may still provide the
-// provider-specific pr_number/mr_number aliases.
-func (f *Focus) UnmarshalJSON(data []byte) error {
-	type plain Focus
-	var wire struct {
-		*plain
-		PRNumber int `json:"pr_number,omitempty"`
-		MRNumber int `json:"mr_number,omitempty"`
-	}
-	wire.plain = (*plain)(f)
-	if err := json.Unmarshal(data, &wire); err != nil {
-		return err
-	}
-	if f.Forge == "" {
-		switch {
-		case wire.MRNumber > 0:
-			f.Forge = "gitlab"
-		case wire.PRNumber > 0:
-			f.Forge = "github"
-		}
-	}
-	if f.ChangeNumber == 0 {
-		if f.Forge == "gitlab" {
-			f.ChangeNumber = wire.MRNumber
-		} else if f.Forge == "github" {
-			f.ChangeNumber = wire.PRNumber
-		}
-	}
-	return nil
-}
-
 // ReadOnly reports whether comments may be added/edited in this focus.
 // v1: always false. Range mode is fully writable so users can annotate;
 // pushes to GitHub are gated separately (see runPush).
@@ -133,20 +102,55 @@ func (f Focus) PickerVisible() bool {
 // focusKeyFor returns the per-view key used to scope comment visibility.
 //
 //	pr:<num>                       — range focus with PR number
-//	range:<baseSHA>..<headSHA>     — range focus without PR number (full 40-char SHAs)
+//	pr:<project>#<num>             — URL-qualified GitHub PR
+//	mr:<num>                       — range focus with MR IID (checkout-scoped)
+//	mr:<project>#<num>             — URL-qualified GitLab MR
+//	range:<baseSHA>..<headSHA>     — range focus without PR number
 //	""                             — working-tree (and unknown)
+//
+// Callers must pass Focus whose BaseSHA/HeadSHA are full OIDs (SetFocus
+// canonicalizeFocusSHAs enforces this). Symbolic refs in those fields would
+// stamp unstable keys and hide comments after stack navigation.
 func focusKeyFor(f Focus) string {
 	if f.Kind != FocusRange {
 		return ""
 	}
 	if f.ChangeNumber > 0 {
 		if f.Forge == "gitlab" {
-			return fmt.Sprintf("mr:%d", f.ChangeNumber)
+			return MRFocusKey(f.ChangeNumber, f.RemoteBaseProject, f.RemoteHost)
 		}
-		// github or empty forge (legacy ChangeNumber without Forge) → pr:N
-		return fmt.Sprintf("pr:%d", f.ChangeNumber)
+		// github or empty forge (legacy ChangeNumber without Forge) → pr:…
+		return PRFocusKey(f.ChangeNumber, f.RemoteBaseProject, f.RemoteHost)
 	}
 	return fmt.Sprintf("range:%s..%s", f.BaseSHA, f.HeadSHA)
+}
+
+// PRFocusKey is the GitHub PR identity used for daemon session keys and
+// comment FocusKey stamping. URL-qualified reviews include owner/repo (and
+// non-github.com host) so same-number PRs do not collide (#870).
+// Bare numbers (empty project) keep the legacy "pr:N" form so existing
+// checkout-scoped sessions continue to match.
+func PRFocusKey(number int, project, host string) string {
+	if project == "" {
+		return fmt.Sprintf("pr:%d", number)
+	}
+	if host != "" && !strings.EqualFold(host, "github.com") {
+		return fmt.Sprintf("pr:%s/%s#%d", host, project, number)
+	}
+	return fmt.Sprintf("pr:%s#%d", project, number)
+}
+
+// MRFocusKey is the GitLab MR identity used for daemon session keys and
+// comment FocusKey stamping. Mirrors PRFocusKey: bare IIDs stay "mr:N";
+// URL-qualified reviews include project (and non-gitlab.com host).
+func MRFocusKey(number int, project, host string) string {
+	if project == "" {
+		return fmt.Sprintf("mr:%d", number)
+	}
+	if host != "" && !strings.EqualFold(host, "gitlab.com") {
+		return fmt.Sprintf("mr:%s/%s#%d", host, project, number)
+	}
+	return fmt.Sprintf("mr:%s#%d", project, number)
 }
 
 // visibleInFocus reports whether c should be shown in the given focus.
@@ -154,7 +158,15 @@ func focusKeyFor(f Focus) string {
 // FocusKey. Within a range focus, the layer/full-stack DiffScope filter
 // also applies. Pure function — no I/O, no locks.
 func visibleInFocus(c Comment, f Focus) bool {
-	if c.FocusKey != focusKeyFor(f) {
+	return visibleInFocusKey(c, focusKeyFor(f), f)
+}
+
+// visibleInFocusKey is visibleInFocus with a precomputed focus key. Use it in
+// per-comment loops: focusKeyFor allocates (Sprintf) on every call, so
+// calling visibleInFocus per comment pays one allocation per comment.
+// Hoisting the key out of the loop makes the scan allocation-free.
+func visibleInFocusKey(c Comment, key string, f Focus) bool {
+	if c.FocusKey != key {
 		return false
 	}
 	if f.Kind == FocusRange {
@@ -191,9 +203,10 @@ func StampWithFocus(c Comment, f Focus) Comment {
 
 // countVisibleComments returns the count of comments visible in the given focus.
 func countVisibleComments(comments []Comment, f Focus) int {
+	key := focusKeyFor(f)
 	n := 0
 	for _, c := range comments {
-		if visibleInFocus(c, f) {
+		if visibleInFocusKey(c, key, f) {
 			n++
 		}
 	}
@@ -208,7 +221,8 @@ func countVisibleComments(comments []Comment, f Focus) int {
 // so it's all-or-nothing — no torn ActiveDiffScope on disk).
 //
 // Caller is responsible for validating the request shape upstream;
-// SetFocus owns SHA validation (via ensureSHAFetched) and persistence.
+// SetFocus owns SHA validation (via ensureSHAFetched), OID canonicalization
+// of BaseSHA/HeadSHA/DefaultSHA, and persistence.
 func (s *Session) SetFocus(f Focus) error {
 	if f.Kind == FocusRange &&
 		f.DiffScope == DiffScopeFullStack &&
@@ -223,6 +237,9 @@ func (s *Session) SetFocus(f Focus) error {
 	s.mu.RUnlock()
 
 	if err := validateFocusSHAs(f, vc, repoRoot, remoteFiles); err != nil {
+		return err
+	}
+	if err := canonicalizeFocusSHAs(&f, vc, repoRoot, remoteFiles); err != nil {
 		return err
 	}
 
@@ -352,6 +369,36 @@ func validateFocusSHAs(f Focus, v vcs.VCS, repoRoot string, remoteFiles bool) er
 	return nil
 }
 
+// canonicalizeFocusSHAs rewrites BaseSHA/HeadSHA/DefaultSHA to full commit
+// OIDs. Branch names and abbreviated SHAs pass validateFocusSHAs
+// (EnsureSHAFetched checks presence via HasObject); this function then
+// resolves them to full OIDs so focusKeyFor stays stable across stack
+// navigation that re-enters with resolved OIDs.
+// No-op for working-tree focus, remote mode, or missing VCS/repo.
+func canonicalizeFocusSHAs(f *Focus, v vcs.VCS, repoRoot string, remoteFiles bool) error {
+	if f == nil || f.Kind != FocusRange || remoteFiles || v == nil || repoRoot == "" {
+		return nil
+	}
+	base, err := vcs.ResolveCommitOID(v, f.BaseSHA, repoRoot)
+	if err != nil {
+		return fmt.Errorf("canonicalizing base %q: %w", f.BaseSHA, err)
+	}
+	head, err := vcs.ResolveCommitOID(v, f.HeadSHA, repoRoot)
+	if err != nil {
+		return fmt.Errorf("canonicalizing head %q: %w", f.HeadSHA, err)
+	}
+	f.BaseSHA = base
+	f.HeadSHA = head
+	if f.DefaultSHA != "" {
+		def, err := vcs.ResolveCommitOID(v, f.DefaultSHA, repoRoot)
+		if err != nil {
+			return fmt.Errorf("canonicalizing default %q: %w", f.DefaultSHA, err)
+		}
+		f.DefaultSHA = def
+	}
+	return nil
+}
+
 // dropStaleCacheOnPRSwitch invalidates the previous PR's cached metadata
 // whenever SetFocus moves between two distinct, non-zero PR numbers. The next
 // time the user comes back to the old GitHub change we want fresh state in case
@@ -360,11 +407,13 @@ func dropStaleCacheOnPRSwitch(oldFocus, newFocus Focus) {
 	if oldFocus.Forge != "github" || newFocus.Forge != "github" || oldFocus.ChangeNumber == 0 || newFocus.ChangeNumber == 0 {
 		return
 	}
-	if oldFocus.ChangeNumber == newFocus.ChangeNumber {
+	if oldFocus.ChangeNumber == newFocus.ChangeNumber &&
+		oldFocus.RemoteBaseProject == newFocus.RemoteBaseProject &&
+		oldFocus.RemoteHost == newFocus.RemoteHost {
 		return
 	}
 	if InvalidatePRCache != nil {
-		InvalidatePRCache(oldFocus.ChangeNumber)
+		InvalidatePRCache(oldFocus.ChangeNumber, oldFocus.RemoteBaseProject, oldFocus.RemoteHost)
 	}
 }
 
@@ -374,6 +423,9 @@ func dropStaleCacheOnPRSwitch(oldFocus, newFocus Focus) {
 // session and confuse the push gate.
 func (s *Session) persistActiveDiffScope(scope string) error {
 	critPath := s.critJSONPath()
+	if critPath == "" {
+		return nil
+	}
 	cj, err := readCritJSONFromDisk(critPath)
 	if err != nil {
 		// File may not exist yet — fall through and create one with just the scope.
@@ -597,6 +649,15 @@ var (
 
 const scopeCacheTTL = 2 * time.Second
 
+func seedAvailableScopes(baseRef string, scopes []string) {
+	scopeCacheMu.Lock()
+	defer scopeCacheMu.Unlock()
+
+	scopeCacheBaseRef = baseRef
+	scopeCacheResult = append([]string(nil), scopes...)
+	scopeCacheExpiry = time.Now().Add(scopeCacheTTL)
+}
+
 // cachedAvailableScopes returns availableScopes results, using a 2-second cache
 // to avoid running VCS commands on every /api/session poll.
 func cachedAvailableScopes(baseRef string, v vcs.VCS) []string {
@@ -728,11 +789,12 @@ func (s *Session) snapshotForScoped() scopedSessionSnapshot {
 		}
 	}
 	rc := make([]Comment, 0, len(s.reviewComments))
+	focusKey := focusKeyFor(s.Focus)
 	for _, c := range s.reviewComments {
 		if !c.Resolved {
 			totalUnresolved++
 		}
-		if !visibleInFocus(c, s.Focus) {
+		if !visibleInFocusKey(c, focusKey, s.Focus) {
 			continue
 		}
 		rc = append(rc, c)
@@ -766,30 +828,39 @@ func addedFileRendersWhole(scope string) bool {
 	return scope != "staged" && scope != "unstaged"
 }
 
-func scopedHunks(fc vcs.FileChange, scope, commit, baseRef, repoRoot string, v vcs.VCS, ignoreWhitespace bool) []vcs.DiffHunk {
-	if v == nil {
-		return nil
+// scopedHunksForCommit returns hunks when a commit (or commit range) pin is set.
+// ok is false when commit is empty and the caller should use scope-based diffs.
+func scopedHunksForCommit(fc vcs.FileChange, commit, repoRoot string, v vcs.VCS, ignoreWhitespace bool) (hunks []vcs.DiffHunk, ok bool) {
+	if commit == "" {
+		return nil, false
 	}
 	if commit == virtualWorkingTreeCommitSHA {
 		h, err := v.FileDiffUnified(fc.Path, "HEAD", repoRoot, ignoreWhitespace)
 		if err == nil {
-			return h
+			return h, true
 		}
-		return nil
+		return nil, true
 	}
-	if base, head, ok := vcs.SplitCommitRange(commit); ok {
+	if base, head, rangeOK := vcs.SplitCommitRange(commit); rangeOK {
 		h, err := v.FileDiffBetweenSHAs(fc.Path, fc.OldPath, base, head, repoRoot, ignoreWhitespace)
 		if err == nil {
-			return h
+			return h, true
 		}
+		return nil, true
+	}
+	h, err := v.FileDiffForCommit(fc.Path, commit, repoRoot, ignoreWhitespace)
+	if err == nil {
+		return h, true
+	}
+	return nil, true
+}
+
+func scopedHunks(fc vcs.FileChange, scope, commit, baseRef, repoRoot string, v vcs.VCS, ignoreWhitespace bool) []vcs.DiffHunk {
+	if v == nil {
 		return nil
 	}
-	if commit != "" {
-		h, err := v.FileDiffForCommit(fc.Path, commit, repoRoot, ignoreWhitespace)
-		if err == nil {
-			return h
-		}
-		return nil
+	if hunks, ok := scopedHunksForCommit(fc, commit, repoRoot, v, ignoreWhitespace); ok {
+		return hunks
 	}
 	showWholeFile := fc.Status == "untracked"
 	if fc.Status == "added" {
@@ -802,7 +873,7 @@ func scopedHunks(fc vcs.FileChange, scope, commit, baseRef, repoRoot string, v v
 		}
 		return nil
 	}
-	if fc.Status == "renamed" && fc.OldPath != "" {
+	if fc.Status == "renamed" && fc.OldPath != "" && (scope == "" || scope == "all" || scope == "branch") {
 		h, err := diffHunksForFile(fc.Path, fc.OldPath, fc.Status, baseRef, repoRoot, ignoreWhitespace, v)
 		if err == nil {
 			return h
@@ -1008,6 +1079,31 @@ func computeScopedDiffHunks(path, scope, commit, status, oldPath, content, baseR
 	return scopedHunks(vcs.FileChange{Path: path, OldPath: oldPath, Status: status}, scope, commit, baseRef, repoRoot, v, ignoreWhitespace)
 }
 
+// scopedDiffContents returns the old- and new-side content paired with a Git
+// index diff. Other VCS backends do not expose staged/unstaged scopes.
+func scopedDiffContents(path, scope, repoRoot, worktreeContent string, v vcs.VCS) (previousContent, content string, ok bool) {
+	content = worktreeContent
+	if v == nil || v.Name() != "git" {
+		return "", content, false
+	}
+
+	switch scope {
+	case "staged":
+		previousContent, _ = v.FileContentAtRef(path, "HEAD", repoRoot)
+		content, _ = v.FileContentAtRef(path, ":0", repoRoot)
+	case "unstaged":
+		previousContent, _ = v.FileContentAtRef(path, ":0", repoRoot)
+		if data, err := os.ReadFile(filepath.Join(repoRoot, path)); err == nil {
+			content = string(data)
+		} else if os.IsNotExist(err) {
+			content = ""
+		}
+	default:
+		return "", content, false
+	}
+	return previousContent, content, true
+}
+
 // GetFileDiffSnapshotScoped returns diff data for a file filtered by scope.
 // When scope is "" or in file mode (scopes only apply to git), delegates to GetFileDiffSnapshot.
 // When commit is non-empty, returns the diff for that single commit.
@@ -1030,5 +1126,12 @@ func (s *Session) GetFileDiffSnapshotScoped(path, scope, commit string, ignoreWh
 	if hunks == nil {
 		hunks = []vcs.DiffHunk{}
 	}
-	return map[string]any{"hunks": hunks}, true
+	result := map[string]any{"hunks": hunks}
+	if commit == "" {
+		if previousContent, scopedContent, ok := scopedDiffContents(path, scope, repoRoot, content, vc); ok {
+			result["previous_content"] = previousContent
+			result["content"] = scopedContent
+		}
+	}
+	return result, true
 }

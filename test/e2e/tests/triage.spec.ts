@@ -15,7 +15,7 @@ test.describe('Comment triage', () => {
     await loadPage(page);
     await switchToDocumentView(page);
 
-    const card = mdSection(page).locator('.comment-card').first();
+    const card = (await mdSection(page)).locator('.comment-card').first();
     await expect(card).toBeVisible();
     await card.locator('.btn-fix').click();
 
@@ -28,7 +28,7 @@ test.describe('Comment triage', () => {
     await loadPage(page);
     await switchToDocumentView(page);
 
-    const card = mdSection(page).locator('.comment-card').first();
+    const card = (await mdSection(page)).locator('.comment-card').first();
     await expect(card).toBeVisible();
     await card.locator('.btn-skip').click();
 
@@ -41,7 +41,7 @@ test.describe('Comment triage', () => {
     await loadPage(page);
     await switchToDocumentView(page);
 
-    const card = mdSection(page).locator('.comment-card').first();
+    const card = (await mdSection(page)).locator('.comment-card').first();
     await expect(card).toBeVisible();
     await card.locator('.btn-pr-comment').click();
 
@@ -58,7 +58,7 @@ test.describe('Comment triage', () => {
     await loadPage(page);
     await switchToDocumentView(page);
 
-    const cards = mdSection(page).locator('.comment-card');
+    const cards = (await mdSection(page)).locator('.comment-card');
     await expect(cards).toHaveCount(2);
     await cards.first().locator('.btn-fix').click();
     await expect(cards.first().locator('.reply-body')).toContainText('fix');
@@ -79,7 +79,7 @@ test.describe('Comment severity', () => {
     await loadPage(page);
     await switchToDocumentView(page);
 
-    const card = mdSection(page).locator('.comment-card').first();
+    const card = (await mdSection(page)).locator('.comment-card').first();
     await expect(card).toHaveClass(/severity-critical/);
     await expect(card.locator('.comment-severity-badge')).toHaveText('Critical');
     await expect(card.locator('.comment-severity-title')).toHaveText('Deadlocks on a slow IdP');
@@ -95,7 +95,7 @@ test.describe('Comment severity', () => {
     await loadPage(page);
     await switchToDocumentView(page);
 
-    const section = mdSection(page);
+    const section = await mdSection(page);
     await expect(section.locator('.comment-card.severity-important')).toHaveCount(1);
     await expect(section.locator('.comment-card.severity-suggestion')).toHaveCount(1);
     await expect(section.locator('.comment-card.severity-missing-test')).toHaveCount(1);
@@ -108,7 +108,7 @@ test.describe('Comment severity', () => {
     await loadPage(page);
     await switchToDocumentView(page);
 
-    const section = mdSection(page);
+    const section = await mdSection(page);
     await expect(section.locator('.comment-card.severity-simplification')).toHaveCount(2);
     await expect(section.locator('.comment-severity-badge')).toHaveText(['Simplification', 'Simplification']);
     await expect(section.locator('.comment-severity-title').first()).toHaveText('fold this into the publisher');
@@ -120,7 +120,7 @@ test.describe('Comment severity', () => {
     await loadPage(page);
     await switchToDocumentView(page);
 
-    const card = mdSection(page).locator('.comment-card').first();
+    const card = (await mdSection(page)).locator('.comment-card').first();
     await expect(card).not.toHaveClass(/has-severity/);
     await expect(card.locator('.comment-severity-badge')).toHaveCount(0);
   });
@@ -137,7 +137,7 @@ test.describe('Quick comment actions', () => {
   });
 
   async function openCommentForm(page: Page) {
-    const section = mdSection(page);
+    const section = await mdSection(page);
     const lineBlock = section.locator('.line-block').first();
     await lineBlock.scrollIntoViewIfNeeded();
     await lineBlock.hover();
@@ -154,7 +154,7 @@ test.describe('Quick comment actions', () => {
     await openCommentForm(page);
     await page.locator('.comment-form .quick-action', { hasText: 'Fix it' }).click();
 
-    const card = mdSection(page).locator('.comment-card').first();
+    const card = (await mdSection(page)).locator('.comment-card').first();
     await expect(card).toBeVisible();
     await expect(card.locator('.comment-body')).toHaveText('fix it');
     // The form submits and closes — the whole point is a single click.
@@ -165,7 +165,7 @@ test.describe('Quick comment actions', () => {
     for (const [label, body] of [['Explain it', 'explain it'], ['PR comment', 'comment inline on the github PR for me as a separate comment']]) {
       await openCommentForm(page);
       await page.locator('.comment-form .quick-action', { hasText: label }).click();
-      await expect(mdSection(page).locator('.comment-card .comment-body').last()).toHaveText(body);
+      await expect((await mdSection(page)).locator('.comment-card .comment-body').last()).toHaveText(body);
     }
   });
 
@@ -175,7 +175,7 @@ test.describe('Quick comment actions', () => {
     await page.locator('.comment-form textarea').fill('this breaks on empty tenants');
     await page.locator('.comment-form .quick-action', { hasText: 'Fix it' }).click();
 
-    const body = mdSection(page).locator('.comment-card .comment-body').first();
+    const body = (await mdSection(page)).locator('.comment-card .comment-body').first();
     await expect(body).toContainText('this breaks on empty tenants');
     await expect(body).toContainText('fix it');
   });
@@ -186,7 +186,7 @@ test.describe('Quick comment actions', () => {
     await loadPage(page);
     await switchToDocumentView(page);
 
-    const section = mdSection(page);
+    const section = await mdSection(page);
     await section.locator('.comment-actions button[title="Edit"]').first().click();
     await expect(section.locator('textarea')).toBeVisible();
     await expect(page.locator('.comment-form .quick-action')).toHaveCount(0);

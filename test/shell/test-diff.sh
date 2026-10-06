@@ -34,7 +34,7 @@ if [ ! -f "$BINARY" ]; then
 fi
 
 # Kill any stale processes on test ports
-for port in "$PORT" "$((PORT + 1))" "$((PORT + 2))" "$((PORT + 3))" "$((PORT + 4))" "$((PORT + 5))"; do
+for port in "$PORT" "$((PORT + 1))" "$((PORT + 2))" "$((PORT + 3))" "$((PORT + 4))" "$((PORT + 5))" "$((PORT + 6))"; do
   lsof -ti tcp:"$port" 2>/dev/null | xargs kill -9 2>/dev/null || true
 done
 
@@ -445,6 +445,25 @@ echo "Starting stacked-toggle crit on port $TOGGLE_PORT (--range A..B)..."
 (cd "$TOGGLE_DIR" && "$ROOT/$BINARY" --port "$TOGGLE_PORT" --no-open --range "$TOGGLE_A_SHA..$TOGGLE_B_SHA") &
 TOGGLE_PID=$!
 
+# Story anchors must use raw hunks even when Ignore whitespace is enabled.
+STORY_PORT=$((PORT + 6))
+STORY_DIR=$(mktemp -d)
+git -C "$STORY_DIR" init -q
+git -C "$STORY_DIR" config user.name "Test"
+git -C "$STORY_DIR" config user.email "test@example.com"
+{
+  echo 'const spacing = 1;'
+  for i in $(seq 1 30); do echo "// Unchanged context $i"; done
+  echo 'export const result = "before";'
+} > "$STORY_DIR/example.js"
+git -C "$STORY_DIR" add example.js
+git -C "$STORY_DIR" commit -qm "Initial example"
+sed -e 's/spacing = 1/spacing  =  1/' -e 's/"before"/"after"/' \
+  "$STORY_DIR/example.js" > "$STORY_DIR/updated.js"
+mv "$STORY_DIR/updated.js" "$STORY_DIR/example.js"
+(cd "$STORY_DIR" && exec "$ROOT/$BINARY" _serve --port "$STORY_PORT" --no-open) &
+STORY_PID=$!
+
 cleanup() {
   kill "$CRIT_PID" 2>/dev/null || true
   kill "$WORD_DIFF_PID" 2>/dev/null || true
@@ -452,23 +471,26 @@ cleanup() {
   kill "$CF_GIT_PID" 2>/dev/null || true
   kill "$RANGE_PID" 2>/dev/null || true
   kill "$TOGGLE_PID" 2>/dev/null || true
+  kill "$STORY_PID" 2>/dev/null || true
   wait "$CRIT_PID" 2>/dev/null || true
   wait "$WORD_DIFF_PID" 2>/dev/null || true
   wait "$CF_FILE_PID" 2>/dev/null || true
   wait "$CF_GIT_PID" 2>/dev/null || true
   wait "$RANGE_PID" 2>/dev/null || true
   wait "$TOGGLE_PID" 2>/dev/null || true
+  wait "$STORY_PID" 2>/dev/null || true
   rm -f .crit.json
   rm -f "$CF_FILE"
   rm -rf "$WORD_DIFF_DIR"
   rm -rf "$CF_GIT_DIR"
   rm -rf "$RANGE_DIR"
   rm -rf "$TOGGLE_DIR"
+  rm -rf "$STORY_DIR"
 }
 trap cleanup EXIT INT TERM
 
 # Wait for servers to be ready (poll until /api/session returns 200, not 503)
-for port_to_wait in "$PORT" "$WORD_DIFF_PORT" "$CF_FILE_PORT" "$CF_GIT_PORT" "$RANGE_PORT" "$TOGGLE_PORT"; do
+for port_to_wait in "$PORT" "$WORD_DIFF_PORT" "$CF_FILE_PORT" "$CF_GIT_PORT" "$RANGE_PORT" "$TOGGLE_PORT" "$STORY_PORT"; do
   for i in $(seq 1 40); do
     if curl -sf "http://127.0.0.1:$port_to_wait/api/session" > /dev/null 2>&1; then
       break
@@ -476,6 +498,34 @@ for port_to_wait in "$PORT" "$WORD_DIFF_PORT" "$CF_FILE_PORT" "$CF_GIT_PORT" "$R
     sleep 0.5
   done
 done
+
+STORY_HUNK_ANCHORS=$(curl -sf "http://127.0.0.1:$STORY_PORT/api/file/diff?path=example.js" | python3 -c '
+import json
+import sys
+
+hunks = json.load(sys.stdin).get("hunks", [])
+if len(hunks) != 2:
+    print(f"Expected exactly two example.js hunks, got {len(hunks)}", file=sys.stderr)
+    sys.exit(1)
+try:
+    anchors = sorted(hunk["OldStart"] for hunk in hunks)
+except (KeyError, TypeError):
+    print("Expected every example.js hunk to contain OldStart", file=sys.stderr)
+    sys.exit(1)
+print(*anchors)
+')
+read -r STORY_SUPPORT_OLD_START STORY_CHAPTER_OLD_START <<< "$STORY_HUNK_ANCHORS"
+
+curl -sf -X POST "http://127.0.0.1:$STORY_PORT/api/story" \
+  -H 'Content-Type: application/json' -d '{"story": {
+    "version": 1,
+    "prologue": {"title": "Story with whitespace changes", "overview": "Keep raw hunk anchors while ignoring whitespace.",
+      "key_changes": ["Update the exported result."], "risks": ["Whitespace filtering must not hide Story hunks."]},
+    "chapters": [{"id": "result", "title": "Update result", "summary": "Change the exported result.",
+      "hunk_refs": [{"file_path": "example.js", "old_start": '"$STORY_CHAPTER_OLD_START"'}]}],
+    "support": [{"reason": "Whitespace-only formatting.",
+      "hunk_refs": [{"file_path": "example.js", "old_start": '"$STORY_SUPPORT_OLD_START"'}]}]
+  }}' > /dev/null
 
 # Clear any leftover comments from previous runs (the daemon persists
 # reviews to ~/.crit/reviews/ — re-running without this accumulates dupes)
@@ -583,8 +633,15 @@ curl -sf -X POST "http://127.0.0.1:$PORT/api/comments" \
     "author": "reviewer"
   }' > /dev/null
 
-# Finish the review to write the review file
-REVIEW_FILE=$(curl -sf -X POST "http://127.0.0.1:$PORT/api/finish" | python3 -c "import json, sys; print(json.load(sys.stdin)['review_file'])")
+# Finish the review to write the review file. /api/finish reports the review
+# itself and not where it landed, so read the path from /api/config: review_path
+# names the identity folder that holds review.json.
+curl -sf -X POST "http://127.0.0.1:$PORT/api/finish" > /dev/null
+REVIEW_FILE=$(curl -sf "http://127.0.0.1:$PORT/api/config" | python3 -c "
+import json, os, sys
+path = json.load(sys.stdin)['review_path']
+print(path if path.endswith('review.json') else os.path.join(path, 'review.json'))
+")
 
 # --- Seed GitHub-synced comments (issue #370) ---
 # The POST API has no `github_id` field (synced comments normally arrive via
@@ -788,6 +845,34 @@ curl -sf -X POST "http://127.0.0.1:$WORD_DIFF_PORT/api/comment/$FOLDED_C/replies
     "author": "agent"
   }' > /dev/null
 
+# --- Markdown table in a diff comment and in a reply ---
+# A table is how an agent lists the call sites it checked. Both bodies must
+# render with a border on every cell; without one the columns run together.
+# The rows sit one per line so the table reads as a table in this file too.
+TABLE_C=$(curl -sf -X POST "http://127.0.0.1:$WORD_DIFF_PORT/api/file/comments?path=main.go" \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "start_line": 10, "end_line": 10,
+    "body": "The handler answers three probes. Here is what each one gets today:\n\n'\
+'| Probe | Path | Body |\n'\
+'| --- | --- | --- |\n'\
+'| kubelet | `/health` | `{\"status\":\"ok\"}` |\n'\
+'| load balancer | `/ready` | 404 |\n'\
+'| operator | `/version` | 404 |\n\n'\
+'The last two need a route."
+  }' | python3 -c "import json,sys; print(json.load(sys.stdin)['id'])")
+
+curl -sf -X POST "http://127.0.0.1:$WORD_DIFF_PORT/api/comment/$TABLE_C/replies?path=main.go" \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "body": "| Route | Handler | Status |\n'\
+'| --- | --- | --- |\n'\
+'| `/health` | healthHandler | done |\n'\
+'| `/ready` | readyHandler | open |\n'\
+'| `/version` | versionHandler | open |",
+    "author": "agent"
+  }' > /dev/null
+
 # --- Instance 5: seed two layer-scope comments on b.txt + verify stamping ---
 curl -sf -X DELETE "http://127.0.0.1:$RANGE_PORT/api/comments" > /dev/null
 
@@ -899,6 +984,7 @@ echo "  3. Carry-forward (file-mode):     http://127.0.0.1:$CF_FILE_PORT"
 echo "  4. Carry-forward (git-mode):      http://127.0.0.1:$CF_GIT_PORT"
 echo "  5. Range mode (--range A..B):     http://127.0.0.1:$RANGE_PORT"
 echo "  6. Stacked PR (layer/full-stack): http://127.0.0.1:$TOGGLE_PORT"
+echo "  7. Story + Ignore whitespace:    http://127.0.0.1:$STORY_PORT"
 echo ""
 echo "Instance 1 — GitHub-synced comment badge (#370):"
 echo "  The overview paragraph (line 8) has a comment authored by 'octocat' that"
@@ -913,6 +999,11 @@ echo "  spacer gap between the /health and startup-code hunks. The spacer should
 echo "  auto-expand so the comment + agent reply are visible inline."
 echo "  The first spacer (respondJSON/logRequest) stays folded — no comments there."
 echo "  Open the All Comments panel (Shift+C) and click the comment to scroll to it."
+echo ""
+echo "Instance 2 — table in a comment and in a reply:"
+echo "  main.go line 10 carries a comment whose body is a markdown table, and a"
+echo "  reply that is a table as well. Every cell draws a border, the header row"
+echo "  sits on a raised background, and the columns stay apart in both themes."
 echo ""
 echo "Carry-forward comments placed on v1 content (instances 3 & 4):"
 echo "  C1 (lines 31-32): sessions table description"
@@ -1034,13 +1125,14 @@ git -C "$WORD_DIFF_DIR" rm -q helpers.go && git -C "$WORD_DIFF_DIR" commit -q -m
 curl -sf -X POST "http://127.0.0.1:$WORD_DIFF_PORT/api/round-complete" > /dev/null
 
 echo ""
-echo "Six views running:"
+echo "Seven views running:"
 echo "  1. Markdown diff (inter-round):   http://127.0.0.1:$PORT"
 echo "  2. Code diff (word-level):        http://127.0.0.1:$WORD_DIFF_PORT"
 echo "  3. Carry-forward (file-mode):     http://127.0.0.1:$CF_FILE_PORT"
 echo "  4. Carry-forward (git-mode):      http://127.0.0.1:$CF_GIT_PORT"
 echo "  5. Range mode (--range A..B):     http://127.0.0.1:$RANGE_PORT"
 echo "  6. Stacked PR (layer/full-stack): http://127.0.0.1:$TOGGLE_PORT"
+echo "  7. Story + Ignore whitespace:    http://127.0.0.1:$STORY_PORT"
 echo ""
 echo "Instance 1: diff view with resolved comments + threaded replies + deletion markers."
 echo "            Comment #2 (resolved): 2 agent replies — visible when expanded."
@@ -1071,5 +1163,9 @@ echo "            still be visible. Toggle: layer shows LAYER ONLY on b.txt;"
 echo "            full-stack shows FULL_STACK ONLY on a.txt. The push-gate"
 echo "            verdict was printed during setup."
 echo ""
+echo "Instance 7: enable Ignore whitespace in Settings, then reload. The Update result"
+echo "            chapter must show the before/after diff, and Support the spacing change."
+echo "            Switch to Diff: only the result change should remain. Switch back to"
+echo "            Story: both chapter and support hunks should still render."
 echo "Press Enter to stop all servers."
 read -r

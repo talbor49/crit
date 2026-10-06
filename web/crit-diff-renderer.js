@@ -142,15 +142,14 @@
     var i = 0;             // position in html string
 
     while (i < html.length) {
-      // Skip HTML tags (don't count them as visible characters)
+      // Skip HTML tags (don't count them as visible characters).
+      // Keep any open word-diff span across tags — closing/reopening at each tag
+      // boundary creates empty highlight spans inside nested syntax markup.
       if (html[i] === '<') {
-        // If we're in a word-diff range, close it before the tag, reopen after
-        if (inRange) result += '</span>';
         var tagEnd = html.indexOf('>', i);
         if (tagEnd === -1) { result += html.slice(i); break; }
         result += html.slice(i, tagEnd + 1);
         i = tagEnd + 1;
-        if (inRange) result += '<span class="' + cssClass + '">';
         continue;
       }
 
@@ -219,61 +218,68 @@
     newBlock.wordDiffHtml = applyWordDiffToHtml(newBlock.html, wd.newRanges, 'diff-word-add');
   }
 
-  // Pre-compute word diffs for all paired del/add runs in a hunk.
-  // Returns a Map<lineIndex, { ranges, cssClass }> mapping hunk line indices to word-diff info.
-  function buildHunkWordDiffs(hunk) {
-    var wordDiffMap = new Map();
-    var lines = hunk.Lines;
-    var i = 0;
-    while (i < lines.length) {
-      if (lines[i].Type === 'del') {
-        // Collect consecutive dels
-        var delStart = i;
-        while (i < lines.length && lines[i].Type === 'del') i++;
-        // Collect consecutive adds
-        var addStart = i;
-        while (i < lines.length && lines[i].Type === 'add') i++;
-        // Pair by similarity so word diffs highlight the right counterpart
-        var delCount = addStart - delStart;
-        var addCount = i - addStart;
-        var delTexts = [];
-        for (var d = 0; d < delCount; d++) delTexts.push(lines[delStart + d].Content);
-        var addTexts = [];
-        for (var a = 0; a < addCount; a++) addTexts.push(lines[addStart + a].Content);
-        var pairs = bestWordDiffPairing(delTexts, addTexts);
-        for (var p = 0; p < pairs.length; p++) {
-          var dIdx = delStart + pairs[p][0];
-          var aIdx = addStart + pairs[p][1];
-          var wd = wordDiff(lines[dIdx].Content, lines[aIdx].Content);
-          if (wd) {
-            wordDiffMap.set(dIdx, { ranges: wd.oldRanges, cssClass: 'diff-word-del' });
-            wordDiffMap.set(aIdx, { ranges: wd.newRanges, cssClass: 'diff-word-add' });
-          }
-        }
-      } else {
-        i++;
+  // Markdown select-to-comment: merge the line blocks a selection touches
+  // into one line range. Null when the selection spans files.
+  // candidates: [{ filePath, startLine, endLine, blockIndex }, ...]
+  function resolveTextSelectionLineRange(candidates) {
+    if (!candidates || candidates.length === 0) return null;
+
+    var filePath = candidates[0].filePath;
+    var startLine = Infinity;
+    var endLine = -Infinity;
+    var afterBlockIndex = null;
+    for (var i = 0; i < candidates.length; i++) {
+      var c = candidates[i];
+      if (c.filePath !== filePath) return null;
+      if (c.startLine < startLine) startLine = c.startLine;
+      if (c.endLine > endLine) endLine = c.endLine;
+      if (c.blockIndex !== null && c.blockIndex !== undefined &&
+          (afterBlockIndex === null || c.blockIndex > afterBlockIndex)) {
+        afterBlockIndex = c.blockIndex;
       }
     }
-    return wordDiffMap;
+
+    return {
+      filePath: filePath,
+      startLine: startLine,
+      endLine: endLine,
+      afterBlockIndex: afterBlockIndex,
+    };
   }
 
-  // Build split-view rows for a del/add run using positional alignment (GitHub-style).
-  // Pairs del[i] with add[i]; surplus dels or adds become single-sided rows.
-  // wordDiffFn(oldContent, newContent) is called for each paired row only.
-  function buildSplitChangeRows(dels, adds, wordDiffFn) {
-    var rows = [];
-    var minLen = Math.min(dels.length, adds.length);
-    for (var i = 0; i < minLen; i++) {
-      var wd = wordDiffFn(dels[i].Content, adds[i].Content);
-      rows.push({ del: dels[i], add: adds[i], wd: wd });
+  // Collect only the parts of a Selection that fall inside contentEls
+  // (side-filtered). Avoids quote pollution when the Range also spans the
+  // opposite diff side (unified del+add).
+  function selectedTextWithinElements(selection, contentEls) {
+    if (!selection || !selection.rangeCount || !contentEls || !contentEls.length) {
+      return '';
     }
-    for (var d = minLen; d < dels.length; d++) {
-      rows.push({ del: dels[d], add: null, wd: null });
+    var selRange = selection.getRangeAt(0);
+    var parts = [];
+    for (var i = 0; i < contentEls.length; i++) {
+      var el = contentEls[i];
+      if (!selRange.intersectsNode(el)) continue;
+      var elParts = [];
+      var showText = (typeof NodeFilter !== 'undefined' && NodeFilter.SHOW_TEXT) ? NodeFilter.SHOW_TEXT : 4;
+      var walker = document.createTreeWalker(el, showText, null);
+      var tn;
+      while ((tn = walker.nextNode())) {
+        if (typeof selection.containsNode === 'function' && !selection.containsNode(tn, true)) {
+          continue;
+        }
+        var text = tn.textContent || '';
+        if (tn === selRange.startContainer && tn === selRange.endContainer) {
+          text = text.slice(selRange.startOffset, selRange.endOffset);
+        } else if (tn === selRange.startContainer) {
+          text = text.slice(selRange.startOffset);
+        } else if (tn === selRange.endContainer) {
+          text = text.slice(0, selRange.endOffset);
+        }
+        if (text) elParts.push(text);
+      }
+      if (elParts.length) parts.push(elParts.join(''));
     }
-    for (var a = minLen; a < adds.length; a++) {
-      rows.push({ del: null, add: adds[a], wd: null });
-    }
-    return rows;
+    return parts.join('\n').trim();
   }
 
   var api = {
@@ -283,8 +289,8 @@
     applyWordDiffToHtml: applyWordDiffToHtml,
     htmlToText: htmlToText,
     applyWordDiffPair: applyWordDiffPair,
-    buildHunkWordDiffs: buildHunkWordDiffs,
-    buildSplitChangeRows: buildSplitChangeRows,
+    resolveTextSelectionLineRange: resolveTextSelectionLineRange,
+    selectedTextWithinElements: selectedTextWithinElements,
   };
   if (typeof window !== 'undefined') {
     window.crit = window.crit || {};
