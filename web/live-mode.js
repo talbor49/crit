@@ -285,7 +285,8 @@
         '</div>' +
         '<div class="crit-live-iframe-pane-inner">' +
         '<div class="crit-live-iframe-frame" id="critLiveFrame">' +
-        // No `sandbox` attribute by design — see spec security section.
+        // Live mode: no `sandbox` attribute by design — the proxy port keeps
+        // the app off the API origin. Preview mode adds one after buildShell().
         '<iframe id="critLiveIframe" title="Live target" referrerpolicy="no-referrer"></iframe>' +
         '<div class="crit-live-iframe-resizer" id="critLiveResizer" role="separator" aria-orientation="vertical" aria-label="Resize live viewport" tabindex="0"></div>' +
         '</div>' +
@@ -353,13 +354,16 @@
     }
     state.isPreview = state.session.review_type === 'preview';
 
+    var titleLabel;
     if (state.isPreview) {
-      var firstFile = (state.session.files && state.session.files.length)
+      titleLabel = (state.session.files && state.session.files.length)
         ? state.session.files[0].path : 'preview';
-      setDocumentTitle('Crit — ' + firstFile);
     } else {
-      setDocumentTitle('Crit — ' + (state.session.origin || 'live'));
+      titleLabel = state.session.origin || 'live';
     }
+    setDocumentTitle(window.crit.formatReviewTitle
+      ? window.crit.formatReviewTitle({ repoName: state.session.repo_name, label: titleLabel })
+      : 'Crit — ' + titleLabel);
 
     // Extract initial route from the origin URL path (e.g.
     // "http://localhost:3333/live.html" → "/live.html") so the iframe
@@ -375,16 +379,36 @@
 
     // Capture proxyOrigin once for the message handler. The agent
     // posts from the proxy origin; the chrome lives on the API origin and
-    // accepts only that source+origin pair.
-    // Preview mode: same-origin (agent served from /preview-content/).
+    // accepts only that source+origin pair. agentTargetOrigin is where the
+    // chrome posts to.
+    // Preview mode: /preview-content is sandboxed (CSP `sandbox` without
+    // allow-same-origin, see preview_handlers.go), so its messages arrive
+    // with origin "null" and postMessage cannot target it by origin. The
+    // guard still pins ev.source to the iframe's window. Posting with '*'
+    // exposes nothing new: the previewed page's own scripts share that
+    // window with the agent and see every message anyway.
     var s = state.session || {};
     var proxyHost = window.location.hostname || 'localhost';
     if (state.isPreview) {
-      state.proxyOrigin = window.location.origin;
+      state.proxyOrigin = 'null';
+      state.agentTargetOrigin = '*';
     } else {
       state.proxyOrigin = 'http://' + proxyHost + ':' + (s.proxy_port || 0);
+      state.agentTargetOrigin = state.proxyOrigin;
     }
     buildShell();
+    // Pairs with the CSP header on /preview-content. The attribute also
+    // covers whatever the frame navigates to (a same-origin URL without the
+    // header, such as /files/), which the header alone cannot.
+    if (state.isPreview && els && els.iframe) {
+      els.iframe.setAttribute('sandbox', 'allow-scripts allow-forms allow-modals allow-popups');
+    }
+    state.promptChecks = shared.setupPromptChecks({}, function (cfg) {
+      shared.applyProjectPromptTrustUI(cfg, document.getElementById('finishBtn'));
+    });
+    state.promptChecks.refresh().then(function (cfg) {
+      state.config = cfg;
+    }).catch(function () { /* Config can be refreshed on Finish. */ });
     // Cache the iframeWindow once buildShell has inserted it.
     state.iframeWindow = els.iframe ? els.iframe.contentWindow : null;
 
@@ -404,11 +428,18 @@
     { key: 'fit',     label: 'Fit',     w: 0,    h: 0 },
   ];
 
+  // A previewed Excalidraw scene is a canvas page: it fills the pane (Fit)
+  // and leaves the saved viewport of other previews alone.
+  function isCanvasPreview() {
+    var files = state.isPreview && state.session && state.session.files;
+    return !!(files && files.length && /\.excalidraw(\.json)?$/i.test(files[0].path));
+  }
+
   function applyViewport(vp, opts) {
     state.viewport = { w: vp.w, h: vp.h, key: vp.key };
     // Persist viewport key in crit-settings cookie. Skip 'custom'
     // (drag-resize) so the next session restarts at the nearest preset.
-    if (vp.key && vp.key !== 'custom' && shared && shared.setSetting) {
+    if (vp.key && vp.key !== 'custom' && !isCanvasPreview() && shared && shared.setSetting) {
       try { shared.setSetting('live_viewport', vp.key); } catch (_) { /* noop */ }
     }
     var paneRect = els.pane.getBoundingClientRect();
@@ -463,7 +494,8 @@
       if (vp) applyViewport(vp);
     });
     // Hydrate persisted viewport (desktop default).
-    var savedKey = (shared && shared.getSetting) ? shared.getSetting('live_viewport', 'desktop') : 'desktop';
+    var savedKey = isCanvasPreview() ? 'fit'
+      : (shared && shared.getSetting) ? shared.getSetting('live_viewport', 'desktop') : 'desktop';
     var initial = VIEWPORTS.find(function (v) { return v.key === savedKey; })
       || VIEWPORTS.find(function (v) { return v.key === 'desktop'; });
     applyViewport(initial);
@@ -945,6 +977,7 @@
     // this wrapper supplies the live-mode dedup flag and uiState wiring.
     return await shared.runFinishReview({
       dedup: finishInFlight,
+      checkConsent: function () { return state.promptChecks.confirmTrust(); },
       onApproved: function () { setUIState('waiting'); },
       onWaiting: function () { setUIState('waiting'); },
       onError: function (err) {
@@ -1016,7 +1049,7 @@
         var p = document.getElementById('waitingPrompt');
         var text = p ? p.textContent : '';
         try {
-          await navigator.clipboard.writeText(text);
+          await shared.copyText(text);
           var label = clip.querySelector('.copy-label');
           if (label) label.textContent = 'Copied';
           clip.classList.add('copied');
@@ -1319,7 +1352,13 @@
     actions.appendChild(cancelBtn);
     replyEl.appendChild(actions);
 
-    function close() { refreshPanel(); }
+    // Restore the reply here: the panel keeps a card with an open editor, and
+    // an unchanged card is not rebuilt.
+    function close() {
+      actions.remove();
+      ta.replaceWith(bodyEl);
+      refreshPanel();
+    }
     cancelBtn.addEventListener('click', function (ev) { ev.stopPropagation(); close(); });
     saveBtn.addEventListener('click', async function (ev) {
       ev.stopPropagation();
@@ -1339,10 +1378,12 @@
         return;
       }
       // Optimistic local update — comment-changed SSE refreshes canonical state.
-      if (Array.isArray(c.replies)) {
-        for (var i = 0; i < c.replies.length; i++) {
-          if (c.replies[i] && c.replies[i].id === replyId) {
-            c.replies[i].body = newBody;
+      // Look the comment up again: a refresh during the edit replaces c.
+      var current = findCommentById(commentId) || c;
+      if (Array.isArray(current.replies)) {
+        for (var i = 0; i < current.replies.length; i++) {
+          if (current.replies[i] && current.replies[i].id === replyId) {
+            current.replies[i].body = newBody;
             break;
           }
         }
@@ -1716,11 +1757,12 @@
         var pending = 2;
         function done() { pending--; if (pending === 0) renderAllPanes(); }
         try {
-          fetch('/api/config').then(function (r) { return r.ok ? r.json() : {}; }).then(function (c) {
-            state.config = c || {};
+          // A failed fetch keeps what we already have rather than blanking it.
+          fetch('/api/config').then(function (r) { return r.ok ? r.json() : null; }).then(function (c) {
+            if (c) state.config = c;
           }).catch(function () {}).finally(done);
-          fetch('/api/session').then(function (r) { return r.ok ? r.json() : {}; }).then(function (s) {
-            state.session = s || {};
+          fetch('/api/session').then(function (r) { return r.ok ? r.json() : null; }).then(function (s) {
+            if (s) state.session = s;
           }).catch(function () {}).finally(done);
         } catch (_) {
           // best-effort
@@ -1748,7 +1790,6 @@
   }
   state.pendingPinId = parsePinFragment();
   state.pendingFlashOnLoad = false;
-  state.pendingCardHighlightClear = false;
   state.resolutionCache = state.resolutionCache || {};
   state.currentRound = state.currentRound || 1;
   state.openPin = state.openPin || null;
@@ -2337,7 +2378,7 @@
       post: function (m) {
         var iw = state.iframeWindow;
         if (!iw) { _sender.requeue(m); return; }
-        try { iw.postMessage(m, state.proxyOrigin); } catch (_) { /* noop */ }
+        try { iw.postMessage(m, state.agentTargetOrigin); } catch (_) { /* noop */ }
       },
     });
 
@@ -2510,8 +2551,13 @@
           return;
         }
       } catch (_) { /* fall through to src reset */ }
+      // Preview frames are sandboxed (opaque origin), so reload() above
+      // always throws there. iframe.src is the first page crit loaded, not
+      // where the reviewer is; reload the route the agent last reported.
       try {
-        var url = els.iframe.src || proxyURL(state.currentRoute || '/');
+        var url = state.isPreview
+          ? proxyURL(state.currentRoute || '/')
+          : (els.iframe.src || proxyURL(state.currentRoute || '/'));
         var sep = url.indexOf('?') >= 0 ? '&' : '?';
         loadIframe(url + sep + '_critRoundReload=' + Date.now());
       } catch (_) { /* noop */ }
@@ -2526,29 +2572,17 @@
   // /api/session at install time; SSE live-round-start handles bumps.
 
   // ---- deep-link activation ----
-  var cardHighlightTimer = null;
   function performFlashAndScroll(pin) {
     if (!pin || !pin.id) return;
-    var clearCardHighlight = state.pendingCardHighlightClear;
-    state.pendingCardHighlightClear = false;
-    if (cardHighlightTimer) {
-      clearTimeout(cardHighlightTimer);
-      cardHighlightTimer = null;
-      try { postToAgent({ type: 'clear-highlight' }); } catch (_) { /* noop */ }
-    }
     var threadScrollAPI = window.crit && window.crit.live && window.crit.live.threadScroll;
     if (threadScrollAPI && threadScrollAPI.scrollThreadToPin) {
       try { threadScrollAPI.scrollThreadToPin(document, pin.id); } catch (_) { /* noop */ }
     }
     var anchor = pin.dom_anchor || pin.domAnchor;
     if (anchor && anchor.css_selector) {
+      // The agent keeps this highlight until the reviewer clicks in the
+      // page, presses Esc, or opens another comment.
       try { postToAgent({ type: 'keep-highlight', selector: anchor.css_selector, scroll: true }); } catch (_) { /* noop */ }
-      if (clearCardHighlight) {
-        cardHighlightTimer = setTimeout(function () {
-          try { postToAgent({ type: 'clear-highlight' }); } catch (_) { /* noop */ }
-          cardHighlightTimer = null;
-        }, 1000);
-      }
     }
     try { postToAgent({ type: 'flash-marker', pin_id: pin.id }); } catch (_) { /* noop */ }
     state.openPin = pin;
@@ -2569,7 +2603,6 @@
       announceLive('Pin ' + pinId + ' not found.');
       state.pendingPinId = null;
       state.pendingFlashOnLoad = false;
-      state.pendingCardHighlightClear = false;
       return;
     }
     var targetPath = pinPath(pin);
@@ -2602,7 +2635,6 @@
     if (!pin || !pin.id) return;
     state.pendingPinId = pin.id;
     state.pendingFlashOnLoad = false;
-    state.pendingCardHighlightClear = true;
     activatePendingPinId();
   }
   state.openPinAndFocus = openPinAndFocus;
@@ -2633,6 +2665,22 @@
     }
   }
   state.openPin_ = state.openPin_ || openPin;
+
+  // ============================================================
+  // Esc in the chrome ends a navigation highlight (a comment card or
+  // deep-link). Inputs and the composer keep their own Esc handling.
+  // ============================================================
+  document.addEventListener('keydown', function (ev) {
+    if (ev.key !== 'Escape' || ev.defaultPrevented) return;
+    var t = ev.target;
+    if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable)) return;
+    var composer = document.querySelector('.crit-live-composer-host');
+    if (composer && composer.dataset.active) return;
+    // This Esc closes Settings or leaves Pin mode; that is all it does.
+    if (state.mode === 'pin') return;
+    if (state.settingsOverlay && state.settingsOverlay.isOpen && state.settingsOverlay.isOpen()) return;
+    try { postToAgent({ type: 'clear-highlight' }); } catch (_) { /* noop */ }
+  });
 
   // ============================================================
   // Esc cancels re-anchor (chrome side).

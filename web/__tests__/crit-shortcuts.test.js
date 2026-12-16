@@ -26,6 +26,9 @@ test('defaults resolve code-review actions from normalized key events', () => {
   assert.equal(shortcuts.actionForEvent({ key: '!', code: 'Digit1', shiftKey: true }, 'code-review'), 'scope_all');
   assert.equal(shortcuts.actionForEvent({ key: '!', code: 'Digit1' }, 'code-review'), 'scope_all');
   assert.equal(shortcuts.actionForEvent({ key: 'p', code: 'KeyP' }, 'code-review'), '');
+  assert.equal(shortcuts.actionForEvent({ key: 'a', code: 'KeyA' }, 'code-review'), 'toggle_viewed');
+  assert.equal(shortcuts.actionForEvent({ key: 'a', code: 'KeyA' }, 'live'), '');
+  assert.equal(shortcuts.actionForEvent({ key: 'o', code: 'KeyO' }, 'code-review'), 'toggle_collapse');
 });
 
 test('overrides persist, replace defaults, and can disable actions', () => {
@@ -61,6 +64,15 @@ test('eventToBinding supports modifier chords and readable special keys', () => 
   assert.equal(shortcuts.eventToBinding({ key: '?', code: 'Slash', shiftKey: true }), 'Shift+/');
   assert.equal(shortcuts.eventToBinding({ key: ' ', code: 'Space' }), 'Space');
   assert.equal(shortcuts.eventToBinding({ key: 'Shift', code: 'ShiftLeft', shiftKey: true }), '');
+});
+
+test('eventToBinding reads Alt+letter by its physical key (macOS Option glyphs)', () => {
+  const { shortcuts } = loadShortcuts();
+  assert.equal(shortcuts.eventToBinding({ key: 'π', code: 'KeyP', altKey: true }), 'Alt+p');
+  assert.equal(shortcuts.eventToBinding({ key: 'ç', code: 'KeyC', altKey: true }), 'Alt+c');
+  assert.equal(shortcuts.eventToBinding({ key: 'Π', code: 'KeyP', altKey: true, shiftKey: true }), 'Alt+Shift+P');
+  assert.equal(shortcuts.eventToBinding({ key: 'p', code: 'KeyP', altKey: true }), 'Alt+p');
+  assert.equal(shortcuts.eventToBinding({ key: 'Dead', code: 'KeyE', altKey: true }), 'Alt+e');
 });
 
 test('malformed and unknown persisted overrides are ignored', () => {

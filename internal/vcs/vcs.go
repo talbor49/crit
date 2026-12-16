@@ -145,12 +145,33 @@ type InitialChangeSnapshotter interface {
 	InitialChangesAndScopes(baseRef, dir string) (changes []FileChange, scopes []string, ok bool, err error)
 }
 
+// BatchFileDiffer is an optional fast path for VCS backends where each command
+// has a high fixed cost (jj snapshots the working copy on every call). It diffs
+// several paths against baseRef in one command. A path whose diff could not be
+// told apart in the output is left out of the map; the caller diffs that one
+// on its own with FileDiffUnifiedCtx.
+type BatchFileDiffer interface {
+	FileDiffsUnifiedCtx(ctx context.Context, paths []string, baseRef, dir string, ignoreWhitespace bool) (map[string][]DiffHunk, error)
+}
+
 // DetectVCS returns the appropriate VCS backend for the current directory.
 // If vcsOverride is set ("git", "sl"/"sapling", or "jj"), that backend is
 // preferred but falls back to git if the requested backend isn't available.
 // Otherwise, auto-detection checks for .jj/ first, then .sl/ (Sapling on git
 // repos has both), then falls back to git. Returns nil if no VCS is detected.
+// When auto-detection picks git and Sapling metadata exists under .git/sl, it
+// prints a hint to stderr.
 func DetectVCS(vcsOverride string) VCS {
+	return detectVCS(vcsOverride, true)
+}
+
+// DetectVCSQuiet is DetectVCS without the Sapling hint, for callers that only
+// need the repository, such as finding the project config.
+func DetectVCSQuiet(vcsOverride string) VCS {
+	return detectVCS(vcsOverride, false)
+}
+
+func detectVCS(vcsOverride string, hint bool) VCS {
 	switch vcsOverride {
 	case "git":
 		return &GitVCS{}
@@ -189,9 +210,9 @@ func DetectVCS(vcsOverride string) VCS {
 	}
 
 	if IsGitRepo() {
-		// Check if Sapling metadata exists under .git/sl — this means sl was used
-		// here but it's primarily a git repo. Hint but don't switch automatically.
-		if hasGitSLDir() {
+		// Sapling metadata under .git/sl means sl was used here but it's
+		// primarily a git repo. Hint but don't switch automatically.
+		if hint && hasGitSLDir() {
 			fmt.Fprintf(os.Stderr, "Hint: Sapling detected. Use --vcs sl or set \"vcs\": \"sl\" in config to use Sapling.\n")
 		}
 		return &GitVCS{}

@@ -11,7 +11,6 @@ import (
 	"io/fs"
 	"log"
 	"math"
-	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -137,8 +136,14 @@ func NewServer(session *Session, frontendFS embed.FS, author string, currentVers
 	mux.HandleFunc("/preview-content/", s.handlePreviewContent)
 	mux.HandleFunc("/preview-content", s.handlePreviewContent)
 
+	// Click-to-load frame for one remote image (see csp.go). No session needed.
+	mux.HandleFunc("/remote-image", s.handleRemoteImage)
+
 	// Theme preview page — static samples, no session needed.
 	mux.HandleFunc("/themes", s.serveHTML("themes.html"))
+
+	// The user's own stylesheet, linked last from index.html and themes.html.
+	mux.HandleFunc("/custom.css", s.handleCustomCSS)
 
 	// Live-mode routes — NOT wrapped in withReady.
 	mux.HandleFunc("/live", s.serveIndexHTML())
@@ -185,6 +190,8 @@ func NewServer(session *Session, frontendFS embed.FS, author string, currentVers
 	mux.HandleFunc("/api/comments", s.withReady(s.handleReviewComments))
 	mux.HandleFunc("/api/review-comment/", s.withReady(s.handleReviewCommentByID))
 	mux.HandleFunc("/api/files/list", s.withReady(s.handleFilesList))
+	mux.HandleFunc("/api/files/comments", s.withReady(s.handleAllFileComments))
+	mux.HandleFunc("/api/viewed", s.withReady(s.handleViewed))
 	mux.HandleFunc("/api/story", s.withReady(s.handleStory))
 
 	// File-scoped endpoints (use ?path= query param)
@@ -211,7 +218,7 @@ func NewServer(session *Session, frontendFS embed.FS, author string, currentVers
 	// Static file serving (repo files need session; embedded assets do not)
 	mux.HandleFunc("/files/", s.withReady(s.handleFiles))
 	mux.Handle(precompressedPrefix, servePrecompressed(frontendFS))
-	mux.Handle("/", http.FileServer(http.FS(frontendFS)))
+	mux.Handle("/", s.serveAssets(frontendFS))
 
 	s.mux = mux
 	return s, nil
@@ -243,7 +250,7 @@ func isLoopbackHost(host string) bool {
 // is bound to a loopback address, the request's Host header must also resolve
 // to a loopback hostname — this is the canonical DNS-rebinding defense.
 func (s *Server) checkHost(r *http.Request) bool {
-	host := requestHost(r.Host)
+	host := config.RequestHost(r.Host)
 	if s.publicURLHost != "" && strings.EqualFold(host, s.publicURLHost) {
 		return true
 	}
@@ -251,18 +258,6 @@ func (s *Server) checkHost(r *http.Request) bool {
 		return true
 	}
 	return isLoopbackHost(host)
-}
-
-func requestHost(hostport string) string {
-	host := hostport
-	if h, _, err := net.SplitHostPort(host); err == nil {
-		host = h
-	} else {
-		// SplitHostPort fails when there's no port (e.g. "Host: [::1]").
-		// Strip IPv6 brackets so ParseIP can recognise the address.
-		host = strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
-	}
-	return host
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -285,7 +280,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // hostForbiddenMessage explains a checkHost rejection so a reverse-proxy /
 // --public-url misconfig is diagnosable from the 403 body (see #788).
 func (s *Server) hostForbiddenMessage(r *http.Request) string {
-	host := requestHost(r.Host)
+	host := config.RequestHost(r.Host)
 	if s.publicURLHost == "" {
 		return fmt.Sprintf(
 			"Forbidden: request Host %q does not match loopback (set --public-url if reaching Crit via a reverse proxy)",
@@ -415,6 +410,11 @@ func (s *Server) WaitBackground(timeout time.Duration) bool {
 func (s *Server) SetSession(session *Session) {
 	if session != nil {
 		session.MarkSessionStarted()
+		if s.configConfigured {
+			for _, problem := range s.checkFinishPrompts(session) {
+				fmt.Fprintf(os.Stderr, "Warning: finish prompt %s\n", problem)
+			}
+		}
 	}
 	s.session.Store(session)
 }
@@ -513,17 +513,32 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) { //nolint
 		resp["close_on_approve_after_ms"] = ms
 	}
 
+	// Where the global config lives (XDG or legacy), for settings-panel hints.
+	resp["global_config_path"] = config.GlobalConfigDisplayPath()
+
+	// The user's own stylesheet, for the settings panel's Custom CSS card.
+	if path := config.CustomCSSPath(); path != "" {
+		resp["custom_css_path"] = path
+		info, err := os.Stat(path)
+		resp["custom_css_exists"] = err == nil && info.Mode().IsRegular()
+	}
+
 	// Integration detection
 	s.addIntegrationStatus(resp)
 
-	for k, v := range s.projectPromptTrustPayload() {
-		resp[k] = v
+	globalPrompts, projectPrompts, trust := s.loadPromptConfig()
+	resp["project_prompts_untrusted"] = trust.Untrusted
+	if trust.HasProjectPrompts {
+		resp["project_prompt_sources"] = trust.Sources
+		resp["project_prompt_content_hash"] = trust.ContentHash
 	}
-	if sess != nil && s.projectPromptsUntrusted() {
-		resp["project_prompt_preview"] = s.renderProjectPromptPreview(sess)
+	mode := finishPromptMode(sess)
+	resp["prompt_problems"] = prompt.Check(globalPrompts, projectPrompts, s.projectDir, s.homeDir, mode, trust.UseProject)
+	if trust.Untrusted {
+		resp["project_prompt_preview"] = prompt.PreviewProjectFinish(projectPrompts, s.projectDir, mode)
 	}
 
-	if sess != nil && sess.ReviewType != "" {
+	if sess.ReviewType != "" {
 		resp["review_type"] = sess.ReviewType
 	}
 
@@ -663,11 +678,12 @@ func (s *Server) handleSession(w http.ResponseWriter, r *http.Request) {
 	}
 	type liveSessionResponse struct {
 		SessionInfo
-		ReviewType  string `json:"review_type,omitempty"`
-		Origin      string `json:"origin,omitempty"`
-		ProxyPort   int    `json:"proxy_port,omitempty"`
-		Title       string `json:"title,omitempty"`
-		Description string `json:"description,omitempty"`
+		ReviewType     string           `json:"review_type,omitempty"`
+		Origin         string           `json:"origin,omitempty"`
+		ProxyPort      int              `json:"proxy_port,omitempty"`
+		Title          string           `json:"title,omitempty"`
+		Description    string           `json:"description,omitempty"`
+		PromptProblems []prompt.Problem `json:"prompt_problems,omitempty"`
 	}
 	resp := liveSessionResponse{SessionInfo: info}
 	if session != nil {
@@ -675,6 +691,9 @@ func (s *Server) handleSession(w http.ResponseWriter, r *http.Request) {
 		resp.Origin = session.Origin
 		resp.ProxyPort = session.ProxyPort
 		resp.Title, resp.Description = session.GetDescribe()
+		if r.URL.Query().Get("check_prompts") == "1" {
+			resp.PromptProblems = s.checkFinishPrompts(session)
+		}
 	}
 	writeJSON(w, resp)
 }
@@ -688,21 +707,36 @@ func (s *Server) serveIndexHTML() http.HandlerFunc {
 // serveHTML serves an embedded HTML page at a clean path (e.g. /themes).
 func (s *Server) serveHTML(name string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
 			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
-		f, err := s.assets.Open(name)
-		if err != nil {
-			http.Error(w, "not found", http.StatusNotFound)
-			return
-		}
-		defer f.Close()
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		if _, err := io.Copy(w, f); err != nil {
-			log.Printf("serveHTML %s: %v", name, err)
-		}
+		s.serveShell(w, name)
 	}
+}
+
+// serveAssets serves the embedded frontend. The HTML shells go through
+// serveShell so they carry the review page's Content-Security-Policy.
+func (s *Server) serveAssets(frontendFS embed.FS) http.Handler {
+	files := http.FileServer(http.FS(frontendFS))
+	index := s.serveHTML("index.html")
+	themes := s.serveHTML("themes.html")
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/", "/index.html":
+			index(w, r)
+		case "/themes.html":
+			themes(w, r)
+		default:
+			// The Excalidraw canvas in the sandboxed preview frame has an
+			// opaque origin, and FontFace loads are CORS requests. The fonts
+			// are public files from the binary, like the agent scripts.
+			if strings.HasPrefix(r.URL.Path, "/fonts/") {
+				w.Header().Set("Access-Control-Allow-Origin", "*")
+			}
+			files.ServeHTTP(w, r)
+		}
+	})
 }
 
 func (s *Server) handleCritAgentJS(w http.ResponseWriter, r *http.Request) {
@@ -757,6 +791,33 @@ func (s *Server) serveEmbeddedCSS(name string) http.HandlerFunc {
 		w.Header().Set("Cache-Control", "no-cache")
 		io.Copy(w, f)
 	}
+}
+
+// handleCustomCSS serves the user stylesheet (userdirs.CustomCSS), read on every request so edits
+// apply on reload. Without one it answers 204 No Content, an empty
+// stylesheet, so pages can link it unconditionally. A file that exists but
+// can't be read is logged.
+func (s *Server) handleCustomCSS(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-cache")
+	path := config.CustomCSSPath()
+	if path == "" {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	css, err := os.ReadFile(path)
+	if err != nil {
+		if !errors.Is(err, fs.ErrNotExist) {
+			log.Printf("custom.css: %v", err)
+		}
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	w.Header().Set("Content-Type", "text/css; charset=utf-8")
+	_, _ = w.Write(css)
 }
 
 // filterFilesAtRound returns the subset of files that have a snapshot recorded
@@ -1072,6 +1133,33 @@ func serveFileDiffAtRound(w http.ResponseWriter, r *http.Request, session *Sessi
 	return true
 }
 
+// handleAllFileComments returns every file's visible comments in one
+// response, keyed by path. The page loads diffs lazily on large reviews, and
+// fetching comments per file costs one request each, so it reads them all
+// here instead.
+func (s *Server) handleAllFileComments(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	round, hasRound, valid := parseRoundParam(w, r)
+	if !valid {
+		return
+	}
+	sess := s.session.Load()
+	byPath := sess.GetVisibleComments()
+	if hasRound && sess.Mode == "files" {
+		for path, comments := range byPath {
+			if atRound := commentsAtOrBeforeRound(comments, round); len(atRound) > 0 {
+				byPath[path] = atRound
+			} else {
+				delete(byPath, path)
+			}
+		}
+	}
+	writeJSON(w, byPath)
+}
+
 // handleFileComments handles GET (list) and POST (create) for file-scoped comments.
 // GET/POST /api/file/comments?path=server.go
 //
@@ -1110,6 +1198,7 @@ func (s *Server) handleFileComments(w http.ResponseWriter, r *http.Request) {
 			Quote     string     `json:"quote"`
 			Author    string     `json:"author"`
 			Scope     string     `json:"scope"`
+			FileHash  string     `json:"file_hash"`
 			DOMAnchor *DOMAnchor `json:"dom_anchor"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -1121,13 +1210,13 @@ func (s *Server) handleFileComments(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
+		sess := s.session.Load()
 		// Live pin: route to AddLivePin before line validation.
 		if req.DOMAnchor != nil {
 			author := req.Author
 			if author == "" {
 				author = s.author
 			}
-			sess := s.session.Load()
 			c, ok := sess.AddLivePin(path, req.Body, author, "", req.DOMAnchor)
 			if !ok {
 				http.Error(w, "Live pin rejected", http.StatusBadRequest)
@@ -1147,10 +1236,10 @@ func (s *Server) handleFileComments(w http.ResponseWriter, r *http.Request) {
 		// Ensure the file is registered in the session. Files that appear after
 		// startup (e.g. user creates a new file while reviewing) may be visible in
 		// scoped views but not yet in s.Files.
-		s.session.Load().EnsureFileEntry(path)
+		sess.EnsureFileEntry(path)
 
 		if req.Scope == "file" {
-			c, ok := s.session.Load().AddFileComment(path, req.Body, req.Author, "")
+			c, ok := sess.AddFileComment(path, req.Body, req.Author, "")
 			if !ok {
 				http.Error(w, "File not found", http.StatusNotFound)
 				return
@@ -1164,8 +1253,12 @@ func (s *Server) handleFileComments(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		c, ok := s.session.Load().AddComment(path, req.StartLine, req.EndLine, normalizeCommentSide(req.Side), req.Body, req.Quote, req.Author, "")
-		if !ok {
+		c, err := sess.AddCommentWithFileHash(path, req.StartLine, req.EndLine, normalizeCommentSide(req.Side), req.Body, req.Quote, req.Author, "", req.FileHash)
+		if errors.Is(err, session.ErrCommentFileChanged) {
+			http.Error(w, "File changed since the comment was opened", http.StatusConflict)
+			return
+		}
+		if err != nil {
 			http.Error(w, "File not found", http.StatusNotFound)
 			return
 		}
@@ -1670,6 +1763,19 @@ func (s *Server) handleRoundComplete(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, map[string]string{"status": "ok"})
 }
 
+// rangeHeadMovedMessage is the daemon log line for a range head that moved
+// between rounds.
+func rangeHeadMovedMessage(mv session.RangeHeadMove) string {
+	msg := fmt.Sprintf("Range head moved: %.7s -> %.7s", mv.OldHead, mv.NewHead)
+	if mv.Rewritten {
+		msg += " (branch rewritten)"
+	}
+	if mv.Carried > 0 {
+		msg += fmt.Sprintf(", %d comment(s) carried forward", mv.Carried)
+	}
+	return msg
+}
+
 // handleFocus accepts POST /api/focus to switch the session's focus.
 // Body is a JSON Focus payload. Rejects full-stack scope without DefaultSHA
 // with HTTP 400. SetFocus emits SSE focus-changed on success.
@@ -1684,7 +1790,9 @@ func (s *Server) handleFocus(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Bad request: "+err.Error(), http.StatusBadRequest)
 		return
 	}
-	if err := s.session.Load().SetFocus(req); err != nil {
+	sess := s.session.Load()
+	// A range picked at the branch tip follows HEAD from round to round.
+	if err := sess.SetFocus(sess.WithHeadRefAtTip(req)); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -1697,7 +1805,7 @@ func (s *Server) handleFinish(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if s.projectPromptsUntrusted() {
+	if _, _, trust := s.loadPromptConfig(); trust.Untrusted {
 		http.Error(w, "project prompt trust required", http.StatusForbidden)
 		return
 	}
@@ -1721,7 +1829,10 @@ func (s *Server) handleFinish(w http.ResponseWriter, r *http.Request) {
 	if unresolvedComments > 0 {
 		comments = listUnresolvedComments(sess)
 	}
-	prompt, promptMeta := s.renderFinishPrompts(sess, approved, stats)
+	finish, ok := s.renderFinishPrompt(w, sess, approved, stats)
+	if !ok {
+		return
+	}
 	nextCommand := session.NextRoundCommand(sess)
 	if !approved {
 		sess.SetWaitingForAgent(true)
@@ -1738,12 +1849,12 @@ func (s *Server) handleFinish(w http.ResponseWriter, r *http.Request) {
 	// as soon as the approved finish response has been processed.
 	finishResp := map[string]any{
 		"status":       "finished",
-		"prompt":       prompt,
+		"prompt":       finish.Prompt,
 		"approved":     approved,
 		"comments":     comments,
 		"next_command": nextCommand,
 		"stats":        stats,
-		"prompt_meta":  promptMeta,
+		"prompt_meta":  finish.Meta,
 	}
 	if ms, enabled := s.cfg.CloseOnApproveAfterMsEnabled(); enabled {
 		finishResp["close_on_approve_after_ms"] = ms
@@ -1756,12 +1867,12 @@ func (s *Server) handleFinish(w http.ResponseWriter, r *http.Request) {
 	// clients can extract it without string matching on the prompt.
 	// Mirror the finish response so review-cycle consumers see the same fields.
 	eventDataMap := map[string]any{
-		"prompt":       prompt,
+		"prompt":       finish.Prompt,
 		"approved":     approved,
 		"stats":        stats,
 		"comments":     comments,
 		"next_command": nextCommand,
-		"prompt_meta":  promptMeta,
+		"prompt_meta":  finish.Meta,
 	}
 	if ms, enabled := s.cfg.CloseOnApproveAfterMsEnabled(); enabled {
 		eventDataMap["close_on_approve_after_ms"] = ms
@@ -1902,6 +2013,13 @@ func (s *Server) handleReviewCycle(w http.ResponseWriter, r *http.Request) {
 	}
 
 	sess := s.session.Load()
+	// A plan hook starts the next round when the agent submits the plan
+	// again. While it waits, the finish prompt says that instead of
+	// `crit plan --name`.
+	if planHook := planHookParam(r, sess); planHook != "" {
+		sess.SetPlanHook(planHook)
+		defer sess.SetPlanHook("")
+	}
 
 	// Subscribe BEFORE round-complete to avoid missing the finish event
 	// if the user clicks "Finish Review" in the brief window between
@@ -1910,6 +2028,13 @@ func (s *Server) handleReviewCycle(w http.ResponseWriter, r *http.Request) {
 	defer sess.Unsubscribe(ch)
 
 	if !sess.IsAwaitingFirstReview() {
+		// A --range review whose head is HEAD (or a branch) shows the commit
+		// the agent is at now, not the one it was at when the daemon started.
+		if mv, err := sess.FollowRangeHead(); err != nil {
+			fmt.Fprintf(os.Stderr, "Warning: range head not updated: %v\n", err)
+		} else if mv.NewHead != "" {
+			fmt.Fprintln(os.Stderr, rangeHeadMovedMessage(mv))
+		}
 		// Agent finished changes — signal round-complete so browser refreshes
 		sess.SignalRoundComplete()
 	}
@@ -1965,6 +2090,20 @@ func (s *Server) handleReviewCycle(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusGatewayTimeout)
 			return
 		}
+	}
+}
+
+// planHookParam returns the plan hook kind a review-cycle client declared
+// (plan_mode or codex), or "" for any other client or session mode.
+func planHookParam(r *http.Request, sess *Session) string {
+	if sess.Mode != "plan" {
+		return ""
+	}
+	switch v := r.URL.Query().Get("plan_hook"); v {
+	case "plan_mode", "codex":
+		return v
+	default:
+		return ""
 	}
 }
 
@@ -2192,6 +2331,12 @@ func (s *Server) handleFiles(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Repo files are untrusted and share the daemon's origin. The review page
+	// loads them only as <img>, which this policy does not affect; an HTML or
+	// SVG file opened here directly (a link, or a sandboxed preview navigating
+	// its tab) renders without script and on an opaque origin.
+	w.Header().Set("Content-Security-Policy", "sandbox")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	http.ServeFile(w, r, cleanPath)
 }
 
@@ -2490,11 +2635,15 @@ func (s *Server) runAgentCmd(prompt string, commentID string, filePath string) {
 			return
 		default:
 		}
-		// Re-read content (and file list/diffs in git mode) so next fetch returns updated data
-		sess.RefreshFileContent()
+		// Re-read content (and file list/diffs in git mode) so next fetch returns
+		// updated data. Git mode leaves content alone: the browser still shows
+		// the text it loaded and comments anchor to it; the next live session
+		// fetch syncs content and moves comments together (SyncWorkingTree).
 		if sess.Mode == "git" {
 			sess.RefreshFileList()
 			sess.RefreshDiffs()
+		} else {
+			sess.RefreshFileContent()
 		}
 		sess.Notify(SSEEvent{Type: "comments-changed"})
 	}

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 // NewLiveSession builds a minimal session for live mode (no files, no VCS).
@@ -90,4 +91,12 @@ func NewPreviewSession(previewFile, reviewPath string) (*Session, error) {
 		s.loadCritJSON()
 	}
 	return s, nil
+}
+
+// IsExcalidrawScene reports whether path names an Excalidraw scene
+// (*.excalidraw or *.excalidraw.json, any case), which preview mode opens as
+// a canvas.
+func IsExcalidrawScene(path string) bool {
+	lower := strings.ToLower(path)
+	return strings.HasSuffix(lower, ".excalidraw") || strings.HasSuffix(lower, ".excalidraw.json")
 }

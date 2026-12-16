@@ -28,12 +28,22 @@ import (
 // user-friendly message instead of a generic init failure.
 var ErrNoChangedFiles = errors.New("no changed files detected (after applying ignore patterns)")
 
+// ErrCommentFileChanged indicates that a line comment targets an older file snapshot.
+var ErrCommentFileChanged = errors.New("file changed since the comment was opened")
+
 // lazyFileThreshold is the maximum number of files to eagerly load
 // content and diffs for. Files beyond this threshold are loaded on demand
 // when the user expands them in the UI. Kept modest so large doc PRs don't
 // pay full parse/network cost up front; the frontend also defers collapsed
 // file bodies in the DOM.
 const lazyFileThreshold = 25
+
+// isLazyIndex reports whether the file at index i of a list of n files is
+// loaded on demand: lists over lazyFileThreshold load only their first
+// lazyFileThreshold files up front.
+func isLazyIndex(n, i int) bool {
+	return n > lazyFileThreshold && i >= lazyFileThreshold
+}
 
 // computeFileHash returns the hex-encoded SHA256 hash of data.
 func computeFileHash(data []byte) string {
@@ -225,6 +235,19 @@ type FileEntry struct {
 	PreviousContent  string    `json:"-"`
 	PreviousComments []Comment `json:"-"`
 
+	// Files and plan mode: the diff base for the next round, taken at Finish
+	// (or at the round's first edit when the agent starts a round without
+	// one) and moved into PreviousContent at round-complete. Keeping it
+	// separate means an edit during the round does not change this round's
+	// diff base (#1082). See setNextBase and takeNextRoundBases.
+	nextBase string
+	// nextBaseComments becomes PreviousComments at round-complete.
+	// loadResolvedComments then overwrites it from review.json, so it only
+	// survives when review.json does not parse: then it is the only fallback.
+	// Do not remove it.
+	nextBaseComments []Comment
+	hasNextBase      bool
+
 	// Lazy loading: when true, Content and DiffHunks are not yet populated.
 	// Call ensureLoaded() before accessing them. Only used when >lazyFileThreshold files.
 	// Content, FileHash, DiffHunks and Lazy are published together under
@@ -236,6 +259,12 @@ type FileEntry struct {
 	// Stats for lazy files (populated from git diff --numstat)
 	LazyAdditions int `json:"-"`
 	LazyDeletions int `json:"-"`
+
+	// ListedHash is the working-tree content hash of a lazy file, computed
+	// when the file is listed so the page can invalidate stale "viewed" marks
+	// without loading the file. Unlike FileHash it is not published with
+	// Content; it is empty for range/--pr focus and deleted files.
+	ListedHash string `json:"-"`
 
 	// Orphaned: file has comments in the review file but is no longer in the session's
 	// file list (e.g., added on branch then deleted). No content or diff available.
@@ -417,7 +446,13 @@ type Session struct {
 	BaseBranchName string // display name of the base branch (e.g. "production", "master")
 	RepoRoot       string
 	OutputDir      string // custom output directory for the review file (empty = RepoRoot)
-	ReviewFilePath string // centralized review file path (~/.crit/reviews/<key>.json)
+	ReviewFilePath string // centralized review file path (<state folder>/reviews/<key>)
+	// Ephemeral sessions never read or write review state: critJSONPath
+	// returns "". Used for throwaway snapshots such as `crit story`'s scope.
+	Ephemeral bool
+	// languages is the compiled `languages` config. SetLanguages sets it once,
+	// before the session is served; it is read without the lock afterwards.
+	languages      config.LanguageRules
 	PlanDir        string // managed storage dir for plan mode (empty for git/files)
 	ReviewRound    int
 	IgnorePatterns []string
@@ -451,6 +486,20 @@ type Session struct {
 	// ingested one). Read/write under s.mu; surfaced via GetSessionInfo.
 	story *Story
 
+	// roundCompletePending is true from SignalRoundComplete until the git
+	// watcher has carried comments forward. SyncWorkingTree must not touch
+	// content in that window. Read/write under s.mu.
+	roundCompletePending bool
+	// roundSignalSeq counts SignalRoundComplete calls, so a watcher run only
+	// clears roundCompletePending when no newer signal arrived meanwhile.
+	roundSignalSeq uint64
+
+	// Short-lived cache of the scope "all" file list (see liveAllChanges).
+	liveChangesMu     sync.Mutex
+	liveChanges       []vcs.FileChange
+	liveChangesKey    string
+	liveChangesExpiry time.Time
+
 	// RoundSnapshots is in-memory state populated from <folder>/snapshots.json
 	// at boot. Persisted via SaveSnapshotsFile; never written into review.json.
 	//
@@ -469,6 +518,15 @@ type Session struct {
 	// yet written to disk. Keyed by file path -> set of comment IDs. buildCritJSON's
 	// applyDeletedCommentIDs drops them after merging with disk.
 	deletedCommentIDs map[string]map[string]struct{}
+	// deletedReplyIDs lists replies the reviewer deleted, so a daemon write
+	// does not take them back from a review file that still has them.
+	deletedReplyIDs map[string]struct{}
+	// resolvedDirtyIDs lists comments whose resolved state the reviewer
+	// changed since the last write, each with the value of resolvedDirtySeq
+	// at the change. A write that takes in a CLI reply keeps the reviewer's
+	// resolved state for these instead of the one on disk.
+	resolvedDirtyIDs map[string]uint64
+	resolvedDirtySeq uint64
 
 	// pendingRemoteDeletes is the provider-neutral delete queue. A concurrent
 	// push may drain it on disk, so lastLoadedPendingDeletes prevents daemon
@@ -486,18 +544,25 @@ type Session struct {
 	// been deleted. time.Timer.Stop() does not wait for callbacks already
 	// executing, so the writeGen check alone is not sufficient to prevent a
 	// snapshot-taken-before-clear from resurrecting the file.
-	writeMu             sync.Mutex
-	pendingWrite        bool
-	title               string
-	description         string
-	status              *Status
-	roundComplete       chan struct{}
-	pendingEdits        int
-	lastRoundEdits      int
-	lastCritJSONMtime   time.Time // mtime after our last WriteFiles(); used to detect external changes
-	awaitingFirstReview bool      // true until first review-cycle completes
-	waitingForAgent     bool      // true between finish (with unresolved comments) and round-complete
-	browserClients      int32     // number of connected SSE browser clients (atomic)
+	writeMu           sync.Mutex
+	pendingWrite      bool
+	title             string
+	description       string
+	status            *Status
+	roundComplete     chan struct{}
+	pollInterval      time.Duration // watcher tick; 0 means 1s (tests shorten it)
+	pendingEdits      int
+	lastRoundEdits    int
+	lastCritJSONMtime time.Time // mtime after our last WriteFiles(); used to detect external changes
+	// diskHasUnloadedComments is set when our last write kept comments or
+	// replies that only disk had, so the watcher reloads despite the mtime match.
+	diskHasUnloadedComments bool
+	// writeSeq counts scheduled writes; see writeFilesSnapshot.writeSeq.
+	writeSeq            uint64
+	awaitingFirstReview bool   // true until first review-cycle completes
+	waitingForAgent     bool   // true between finish (with unresolved comments) and round-complete
+	planHook            string // plan_mode | codex while a plan hook waits on review-cycle
+	browserClients      int32  // number of connected SSE browser clients (atomic)
 
 	// Focus is the discriminator that selects what the session is showing.
 	// Defaults to FocusWorkingTree (today's behavior). Range-mode sessions
@@ -540,6 +605,12 @@ type CritJSON struct {
 	Title       string `json:"title,omitempty"`
 	Description string `json:"description,omitempty"`
 
+	// SharedLines maps each comment id to the lines it was sent with in the
+	// last share. A pull takes crit-web's placement for a comment only when
+	// the local comment is still on those lines; if the local carry moved
+	// it since, the local placement wins.
+	SharedLines map[string]SharedLine `json:"shared_lines,omitempty"`
+
 	// CWD is the directory the daemon ran in. The session key is a hash of it,
 	// so it cannot be recovered from the key alone — `crit resume` reads it to
 	// restart a review from a different directory. Absent in reviews written
@@ -551,6 +622,16 @@ type CritJSON struct {
 	ActiveDiffScope string `json:"active_diff_scope,omitempty"`
 
 	PendingRemoteDeletes []RemoteRef `json:"pending_remote_deletes,omitempty"`
+
+	// ViewedFiles holds the reviewer's viewed marks by path, for views that
+	// are not a PR or MR layer. It is top-level rather than on CritJSONFile
+	// because Files only keeps paths with comments.
+	ViewedFiles map[string]ViewedFile `json:"viewed_files,omitempty"`
+	// ChangeViewedFiles holds the marks made on a PR or MR layer, keyed by
+	// the change's identity (focusKeyFor: forge, host, project and number)
+	// and then by path, so the same path in another layer or another
+	// repository's same-numbered PR keeps its own mark.
+	ChangeViewedFiles map[string]map[string]ViewedFile `json:"change_viewed_files,omitempty"`
 
 	// ReviewType distinguishes review modes. "" (zero value) = code review.
 	// "live" = live mode. Omitted from JSON when empty for back-compat.
@@ -653,6 +734,12 @@ type StoryCoverage struct {
 	AutoRepaired bool     `json:"auto_repaired,omitempty"` // back-fill into Support triggered
 }
 
+// SharedLine is a comment's line range as sent in the last share.
+type SharedLine struct {
+	StartLine int `json:"start_line"`
+	EndLine   int `json:"end_line"`
+}
+
 // CritJSONFile is the per-file section in review files.
 type CritJSONFile struct {
 	Status   string    `json:"status"`
@@ -670,12 +757,19 @@ func populateLazyFile(fe *FileEntry, fc vcs.FileChange, numstats map[string]vcs.
 	if ns, ok := numstats[fc.Path]; ok {
 		fe.LazyAdditions = ns.Additions
 		fe.LazyDeletions = ns.Deletions
-	} else if diskFallback && (fc.Status == "untracked" || fc.Status == "added") {
-		if data, err := os.ReadFile(fe.AbsPath); err == nil {
-			fe.LazyAdditions = strings.Count(string(data), "\n")
-			if len(data) > 0 && data[len(data)-1] != '\n' {
-				fe.LazyAdditions++
-			}
+	}
+	if !diskFallback || fc.Status == "deleted" {
+		return
+	}
+	data, err := os.ReadFile(fe.AbsPath)
+	if err != nil {
+		return
+	}
+	fe.ListedHash = fileHash(data)
+	if _, ok := numstats[fc.Path]; !ok && (fc.Status == "untracked" || fc.Status == "added") {
+		fe.LazyAdditions = strings.Count(string(data), "\n")
+		if len(data) > 0 && data[len(data)-1] != '\n' {
+			fe.LazyAdditions++
 		}
 	}
 }
@@ -683,7 +777,9 @@ func populateLazyFile(fe *FileEntry, fc vcs.FileChange, numstats map[string]vcs.
 // populateEagerFile reads content and computes diffs for a file loaded at startup.
 // The vcs parameter is used for computing diffs; pass nil to fall back to
 // the git package-level functions.
-func populateEagerFile(fe *FileEntry, fc vcs.FileChange, baseRef, root string, vc vcs.VCS) bool {
+// diffs holds hunks batchDiffs already computed, keyed by path; a file not in
+// it is diffed on its own.
+func populateEagerFile(fe *FileEntry, fc vcs.FileChange, baseRef, root string, vc vcs.VCS, diffs map[string][]vcs.DiffHunk) bool {
 	if fc.Status != "deleted" {
 		data, err := os.ReadFile(fe.AbsPath)
 		if err != nil {
@@ -697,7 +793,7 @@ func populateEagerFile(fe *FileEntry, fc vcs.FileChange, baseRef, root string, v
 		if fc.Status == "added" || fc.Status == "untracked" {
 			fe.DiffHunks = vcs.FileDiffUnifiedNewFile(fe.Content)
 		} else {
-			populateEagerFileDiff(fe, fc, baseRef, root, vc)
+			populateEagerFileDiff(fe, fc, baseRef, root, vc, diffs)
 		}
 	}
 
@@ -706,13 +802,55 @@ func populateEagerFile(fe *FileEntry, fc vcs.FileChange, baseRef, root string, v
 }
 
 // populateEagerFileDiff computes diff hunks for an eager-loaded file.
-func populateEagerFileDiff(fe *FileEntry, fc vcs.FileChange, baseRef, root string, vc vcs.VCS) {
+func populateEagerFileDiff(fe *FileEntry, fc vcs.FileChange, baseRef, root string, vc vcs.VCS, diffs map[string][]vcs.DiffHunk) {
+	if hunks, ok := diffs[fc.Path]; ok {
+		fe.DiffHunks = hunks
+		return
+	}
 	hunks, err := diffHunksForFile(fc.Path, fc.OldPath, fc.Status, baseRef, root, false, vc)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Warning: diff failed for %s: %v\n", fc.Path, err)
 	} else {
 		fe.DiffHunks = hunks
 	}
+}
+
+// eagerDiffPaths lists the files of changes that populateEagerFile diffs
+// through the VCS: the eager ones that are neither new nor deleted, leaving
+// out renames with an old path, which take the rename-aware git diff.
+func eagerDiffPaths(changes []vcs.FileChange) []string {
+	var paths []string
+	for i, fc := range changes {
+		if isLazyIndex(len(changes), i) {
+			break
+		}
+		switch {
+		case fc.Status == "deleted", fc.Status == "added", fc.Status == "untracked":
+		case fc.Status == "renamed" && fc.OldPath != "":
+		default:
+			paths = append(paths, fc.Path)
+		}
+	}
+	return paths
+}
+
+// batchDiffs diffs paths against baseRef in one call when the backend offers
+// it (vcs.BatchFileDiffer), as jj does: each jj command snapshots the working
+// copy, so one command per file dominates startup on a large repo. It returns
+// nil when the backend has no batch diff or the call fails; any path missing
+// from the result is diffed on its own.
+func batchDiffs(v vcs.VCS, paths []string, baseRef, root string) map[string][]vcs.DiffHunk {
+	bd, ok := v.(vcs.BatchFileDiffer)
+	if !ok || len(paths) == 0 {
+		return nil
+	}
+	// On error diffs may still hold the paths diffed before the failure; the
+	// callers diff every missing path on its own.
+	diffs, err := bd.FileDiffsUnifiedCtx(context.Background(), paths, baseRef, root, false)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Warning: batched diff failed, diffing the remaining files one at a time: %v\n", err)
+	}
+	return diffs
 }
 
 // NewSessionFromGit creates a session by auto-detecting changed files via git.
@@ -880,6 +1018,7 @@ func newGitSession(v vcs.VCS, ignorePatterns []string, requireChanges bool) (*Se
 		}
 	}
 
+	diffs := batchDiffs(v, eagerDiffPaths(changes), baseRef, root)
 	for i, fc := range changes {
 		absPath := filepath.Join(root, fc.Path)
 		fe := &FileEntry{
@@ -887,13 +1026,13 @@ func newGitSession(v vcs.VCS, ignorePatterns []string, requireChanges bool) (*Se
 			OldPath:   fc.OldPath,
 			AbsPath:   absPath,
 			Status:    fc.Status,
-			FileType:  detectFileType(fc.Path),
+			FileType:  detectFileType(config.LanguageRules{}, fc.Path),
 			Generated: vcs.IsGenerated(fc.Path, s.generatedRules),
 		}
 
-		if len(changes) > lazyFileThreshold && i >= lazyFileThreshold {
+		if isLazyIndex(len(changes), i) {
 			populateLazyFile(fe, fc, numstats, true)
-		} else if !populateEagerFile(fe, fc, baseRef, root, v) {
+		} else if !populateEagerFile(fe, fc, baseRef, root, v, diffs) {
 			continue
 		}
 		s.Files = append(s.Files, fe)
@@ -1048,7 +1187,7 @@ func NewSessionFromFiles(paths []string, ignorePatterns []string) (*Session, err
 			Path:      relPath,
 			AbsPath:   absPath,
 			Status:    "modified",
-			FileType:  detectFileType(absPath),
+			FileType:  detectFileType(config.LanguageRules{}, relPath),
 			Content:   string(data),
 			FileHash:  fileHash(data),
 			Comments:  []Comment{},
@@ -1084,7 +1223,7 @@ func NewSessionFromFiles(paths []string, ignorePatterns []string) (*Session, err
 // exist. See plan v4 §Lock discipline.
 func (s *Session) captureBaselineAndPersist() {
 	s.captureRoundSnapshot(s.ReviewRound)
-	if s.ReviewFilePath == "" && s.OutputDir == "" {
+	if s.Ephemeral || (s.ReviewFilePath == "" && s.OutputDir == "") {
 		return
 	}
 	if len(s.RoundSnapshots) == 0 {
@@ -1226,13 +1365,31 @@ func isBinaryExtension(ext string) bool {
 	return false
 }
 
-// detectFileType returns "markdown" for .md files, "code" for everything else.
-func detectFileType(path string) string {
+// detectFileType returns the file type a `languages` rule sets for path, or
+// else "markdown" for .md files and "code" for everything else.
+func detectFileType(languages config.LanguageRules, path string) string {
+	if fileType, ok := languages.FileType(path); ok {
+		return fileType
+	}
 	ext := strings.ToLower(filepath.Ext(path))
 	if ext == ".md" || ext == ".markdown" || ext == ".mdown" {
 		return "markdown"
 	}
 	return "code"
+}
+
+// SetLanguages applies the `languages` config: files a rule matches are
+// reclassified now, and files added later go through the same rules. Call it
+// once, before the session is served.
+func (s *Session) SetLanguages(languages config.LanguageRules) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.languages = languages
+	for _, f := range s.Files {
+		if f.FileType == "markdown" || f.FileType == "code" {
+			f.FileType = detectFileType(languages, f.Path)
+		}
+	}
 }
 
 // FileByPath returns the FileEntry for a given relative path, or nil.
@@ -1266,11 +1423,22 @@ func extractAnchor(content string, startLine, endLine int) string {
 
 // AddComment adds a comment to a specific file.
 func (s *Session) AddComment(filePath string, startLine, endLine int, side, body, quote, author, userID string) (Comment, bool) {
+	c, err := s.AddCommentWithFileHash(filePath, startLine, endLine, side, body, quote, author, userID, "")
+	return c, err == nil
+}
+
+// AddCommentWithFileHash adds a line comment if its optional file hash still
+// matches. Old-side comments point at the base version, which a working-tree
+// edit does not change, so they skip the check.
+func (s *Session) AddCommentWithFileHash(filePath string, startLine, endLine int, side, body, quote, author, userID, expectedHash string) (Comment, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	f := s.fileByPathLocked(filePath)
 	if f == nil {
-		return Comment{}, false
+		return Comment{}, os.ErrNotExist
+	}
+	if expectedHash != "" && side != "old" && f.FileHash != expectedHash {
+		return Comment{}, ErrCommentFileChanged
 	}
 
 	// For old-side comments, line numbers reference the base version of the file,
@@ -1306,7 +1474,7 @@ func (s *Session) AddComment(filePath string, startLine, endLine int, side, body
 	}, s.Focus)
 	f.Comments = append(f.Comments, c)
 	s.scheduleWrite()
-	return c, true
+	return c, nil
 }
 
 // AddFileComment adds a file-level comment (not tied to specific lines).
@@ -1448,14 +1616,16 @@ func (s *Session) UpdateReviewComment(id, body string) (Comment, bool) {
 }
 
 // DeleteReviewComment deletes a review-level comment by ID. Review-level
-// comments are local-only (not synced to GitHub PR review comments), so a
-// straight removal is safe — there is no upstream record to tombstone.
+// comments are local-only (not synced to GitHub PR review comments), so there
+// is no upstream record to delete. The local tombstone stops the next write
+// from re-adding the comment from disk.
 func (s *Session) DeleteReviewComment(id string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for i, c := range s.reviewComments {
 		if c.ID == id {
 			s.reviewComments = append(s.reviewComments[:i], s.reviewComments[i+1:]...)
+			s.trackDeletedComment(reviewCommentTombstones, id)
 			s.scheduleWrite()
 			return true
 		}
@@ -1478,6 +1648,7 @@ func (s *Session) ResolveReviewComment(id string, resolved bool) (Comment, bool)
 				s.reviewComments[i].ResolvedRound = 0
 			}
 			s.reviewComments[i].UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+			s.markResolvedDirtyLocked(id)
 			s.scheduleWrite()
 			return s.reviewComments[i], true
 		}
@@ -1531,6 +1702,7 @@ func (s *Session) AddReviewCommentReply(commentID, body, author, userID string) 
 			s.reviewComments[i].Resolved = false
 			s.reviewComments[i].ResolvedRound = 0
 			s.reviewComments[i].UpdatedAt = now
+			s.markResolvedDirtyLocked(commentID)
 			s.scheduleWrite()
 			return r, true
 		}
@@ -1569,6 +1741,7 @@ func (s *Session) DeleteReviewCommentReply(commentID, replyID string) bool {
 				if r.ID == replyID {
 					s.reviewComments[i].Replies = append(s.reviewComments[i].Replies[:j], s.reviewComments[i].Replies[j+1:]...)
 					s.reviewComments[i].UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+					s.markReplyDeletedLocked(replyID)
 					s.scheduleWrite()
 					return true
 				}
@@ -1652,6 +1825,7 @@ func (s *Session) SetCommentResolved(filePath, id string, resolved bool) (Commen
 		f.Comments[i].ResolvedRound = 0
 	}
 	f.Comments[i].UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+	s.markResolvedDirtyLocked(id)
 	s.scheduleWrite()
 	return f.Comments[i], true
 }
@@ -1745,8 +1919,13 @@ func (s *Session) appendPendingRemoteDelete(ref RemoteRef) {
 	s.pendingRemoteDeletes = append(s.pendingRemoteDeletes, ref)
 }
 
-// trackDeletedComment records a file comment ID as deleted so the merge logic
-// does not re-add it from disk. Caller must hold s.mu.
+// reviewCommentTombstones is the deletedCommentIDs key for review-level
+// comments. It contains NUL, so it never collides with a file path.
+const reviewCommentTombstones = "\x00review"
+
+// trackDeletedComment records a comment ID as deleted so the merge logic does
+// not re-add it from disk. filePath is the comment's file, or
+// reviewCommentTombstones for a review-level comment. Caller must hold s.mu.
 func (s *Session) trackDeletedComment(filePath, id string) {
 	if s.deletedCommentIDs == nil {
 		s.deletedCommentIDs = make(map[string]map[string]struct{})
@@ -1802,6 +1981,7 @@ func (s *Session) AddReply(filePath, commentID, body, author, userID string) (Re
 	f.Comments[i].Resolved = false
 	f.Comments[i].ResolvedRound = 0
 	f.Comments[i].UpdatedAt = now
+	s.markResolvedDirtyLocked(commentID)
 	s.scheduleWrite()
 	return r, true
 }
@@ -1844,6 +2024,7 @@ func (s *Session) DeleteReply(filePath, commentID, replyID string) bool {
 			}
 			f.Comments[i].Replies = append(f.Comments[i].Replies[:j], f.Comments[i].Replies[j+1:]...)
 			f.Comments[i].UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+			s.markReplyDeletedLocked(replyID)
 			s.scheduleWrite()
 			return true
 		}
@@ -1860,10 +2041,31 @@ func (s *Session) GetComments(filePath string) []Comment {
 	if f == nil {
 		return []Comment{}
 	}
-	result := make([]Comment, 0, len(f.Comments))
+	return visibleCommentsLocked(f.Comments, focusKeyFor(s.Focus), s.Focus)
+}
+
+// GetVisibleComments returns every file's comments that are visible in the
+// current focus, keyed by path. Files with no visible comments are left out.
+// The page uses it to show comments on files whose diffs have not loaded.
+func (s *Session) GetVisibleComments() map[string][]Comment {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	focusKey := focusKeyFor(s.Focus)
-	for _, c := range f.Comments {
-		if !visibleInFocusKey(c, focusKey, s.Focus) {
+	result := make(map[string][]Comment)
+	for _, f := range s.Files {
+		if cs := visibleCommentsLocked(f.Comments, focusKey, s.Focus); len(cs) > 0 {
+			result[f.Path] = cs
+		}
+	}
+	return result
+}
+
+// visibleCommentsLocked copies the comments visible under focusKey, with
+// their replies, so callers can read them after the lock is released.
+func visibleCommentsLocked(comments []Comment, focusKey string, focus Focus) []Comment {
+	result := make([]Comment, 0, len(comments))
+	for _, c := range comments {
+		if !visibleInFocusKey(c, focusKey, focus) {
 			continue
 		}
 		if len(c.Replies) > 0 {
@@ -1900,27 +2102,6 @@ func (s *Session) FindCommentByID(id string, filePath string) (Comment, string, 
 		}
 	}
 	return Comment{}, "", false
-}
-
-// GetAllComments returns all comments grouped by file path.
-func (s *Session) GetAllComments() map[string][]Comment {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	result := make(map[string][]Comment)
-	for _, f := range s.Files {
-		if len(f.Comments) > 0 {
-			comments := make([]Comment, len(f.Comments))
-			copy(comments, f.Comments)
-			for i, c := range comments {
-				if len(c.Replies) > 0 {
-					comments[i].Replies = make([]Reply, len(c.Replies))
-					copy(comments[i].Replies, c.Replies)
-				}
-			}
-			result[f.Path] = comments
-		}
-	}
-	return result
 }
 
 // TotalCommentCount returns the total number of comments across all files and review comments.
@@ -2039,7 +2220,7 @@ func (s *Session) EnsureFileEntry(path string) bool {
 		Path:      path,
 		AbsPath:   absPath,
 		Status:    status,
-		FileType:  detectFileType(path),
+		FileType:  detectFileType(s.languages, path),
 		Content:   string(data),
 		FileHash:  fileHash(data),
 		Comments:  []Comment{},
@@ -2107,10 +2288,41 @@ func (s *Session) SetAwaitingFirstReview(v bool) {
 	s.awaitingFirstReview = v
 }
 
+// SetPlanHook records the kind of plan hook waiting on the review ("" when none).
+func (s *Session) SetPlanHook(v string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.planHook = v
+}
+
+// PlanHook returns the kind of plan hook waiting on the review, or "".
+func (s *Session) PlanHook() string {
+	if s == nil {
+		return ""
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.planHook
+}
+
 // setWaitingForAgent marks whether the session is in the "waiting for agent edits" phase.
+// Entering it (Finish) resets the edit count, so the waiting screen counts only
+// the agent's edits, not edits made while the reviewer was still reviewing.
+// In files and plan mode it also takes each markdown file's next diff base:
+// the content as the reviewer finished it.
 func (s *Session) setWaitingForAgent(v bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if v && !s.waitingForAgent {
+		s.pendingEdits = 0
+		if s.Mode != "git" {
+			for _, f := range s.Files {
+				if f.FileType == "markdown" && f.Status != "deleted" && !f.Lazy {
+					f.setNextBase()
+				}
+			}
+		}
+	}
 	s.waitingForAgent = v
 }
 
@@ -2128,6 +2340,10 @@ func (s *Session) isWaitingForAgent() bool {
 // the review file. This prevents a TOCTOU race where GetSessionInfo could observe the
 // new round number before carry-forward is complete, returning empty comments.
 func (s *Session) SignalRoundComplete() {
+	// Wait for an in-flight write (SyncWorkingTree saves moved comment
+	// positions synchronously) so the watcher reloads what matches Content.
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
 	s.mu.Lock()
 	if s.writeTimer != nil {
 		s.writeTimer.Stop()
@@ -2137,6 +2353,8 @@ func (s *Session) SignalRoundComplete() {
 	s.lastRoundEdits = s.pendingEdits
 	s.pendingEdits = 0
 	s.waitingForAgent = false
+	s.roundCompletePending = s.Mode == "git"
+	s.roundSignalSeq++
 	// Clear comments on all files.
 	// ReviewRound is incremented later by the watcher after carry-forward.
 	for _, f := range s.Files {
@@ -2152,12 +2370,12 @@ func (s *Session) SignalRoundComplete() {
 // ClearAllComments removes all comments from all files and resets comment IDs and review round.
 // Used by the E2E test cleanup endpoint to return the server to a clean initial state.
 // It also removes the review file entry from s.Files and deletes the review file from disk
-// (centralized storage under ~/.crit/reviews/).
+// (centralized storage under the state folder's reviews/).
 func (s *Session) ClearAllComments() {
 	// Hold writeMu for the duration so any in-flight debounced write must
 	// finish (and observe the new writeGen) before we proceed. Without this,
 	// a WriteFiles() call that passed the gen check a moment ago could
-	// atomicWriteFile the old snapshot back onto disk after os.Remove below.
+	// AtomicWriteFile the old snapshot back onto disk after os.Remove below.
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	s.mu.Lock()
@@ -2177,6 +2395,7 @@ func (s *Session) ClearAllComments() {
 		f.Comments = []Comment{}
 		f.PreviousComments = nil
 		f.PreviousContent = ""
+		f.clearNextBase()
 		filtered = append(filtered, f)
 	}
 	s.Files = filtered
@@ -2186,14 +2405,14 @@ func (s *Session) ClearAllComments() {
 	s.lastCritJSONMtime = time.Time{}
 	s.pendingWrite = false
 	s.waitingForAgent = false
-	// Cleanup also resets the watcher's round state. A detected fixture edit
-	// must not suppress the next markdown PreviousContent snapshot.
+	// Cleanup also resets the watcher's round state (with each file's next
+	// base, cleared above), so a detected fixture edit does not carry over.
 	s.pendingEdits = 0
 	s.lastRoundEdits = 0
 	critPath := s.critJSONPath()
 	s.mu.Unlock()
 	// Full-folder cleanup; idempotent on missing folder.
-	if err := os.RemoveAll(critPath); err != nil && !os.IsNotExist(err) {
+	if err := ClearReviewFolder(critPath); err != nil {
 		fmt.Fprintf(os.Stderr, "Warning: removing review folder: %v\n", err)
 	}
 }
@@ -2274,7 +2493,7 @@ func (s *Session) ChangeBaseBranch(branch string) error { //nolint:gocyclo // in
 			OldPath:   fc.OldPath,
 			AbsPath:   absPath,
 			Status:    fc.Status,
-			FileType:  detectFileType(fc.Path),
+			FileType:  detectFileType(s.languages, fc.Path),
 			Comments:  []Comment{},
 			Generated: vcs.IsGenerated(fc.Path, generatedRules),
 		}
@@ -2411,6 +2630,10 @@ func (s *Session) restoreFileCommentsLocked(cj *CritJSON) {
 // observed the session yet.
 func (s *Session) loadCritJSONLocked() {
 	identity := s.critJSONPath()
+	if identity == "" {
+		// No review destination: don't read review.json from the cwd.
+		return
+	}
 
 	// Capture identity-on-entry. If ReviewFilePath / OutputDir were set
 	// BEFORE this call (the canonical resumed-session path in cli_serve),
@@ -2584,7 +2807,7 @@ func (s *Session) applyOrphanedCritFile(path string, cf CritJSONFile, byPath, by
 	fe := &FileEntry{
 		Path:     path,
 		Status:   "removed",
-		FileType: detectFileType(path),
+		FileType: detectFileType(s.languages, path),
 		Comments: comments,
 		Orphaned: true,
 	}
@@ -2687,6 +2910,7 @@ func (s *Session) GetFileSnapshot(path string) (map[string]any, bool) {
 		"path":      f.Path,
 		"status":    f.Status,
 		"file_type": f.FileType,
+		"lang":      s.languages.Lang(f.Path),
 		"content":   f.Content,
 		"file_hash": f.FileHash,
 	}, true
@@ -2724,7 +2948,8 @@ func (s *Session) GetFileSnapshotFromDisk(path string) (map[string]any, bool) {
 	return map[string]any{
 		"path":      path,
 		"status":    "modified",
-		"file_type": detectFileType(path),
+		"file_type": detectFileType(s.languages, path),
+		"lang":      s.languages.Lang(path),
 		"content":   string(data),
 		"file_hash": fileHash(data),
 	}, true
@@ -2820,31 +3045,23 @@ func (s *Session) GetFileDiffSnapshot(path string, ignoreWhitespace bool) (map[s
 	}
 
 	s.mu.RLock()
-	if f.FileType == "code" {
+	// Code files, and markdown in git mode, use the VCS hunks. Markdown in
+	// git mode also returns the base content so the frontend can render a
+	// Previous-vs-Current split (same renderers as files-mode round diffs).
+	// I/O happens outside the lock.
+	if f.FileType == "code" || s.Mode == "git" {
 		hunks := f.DiffHunks
 		status := f.Status
 		oldPath := f.OldPath
 		focus := s.Focus
+		withPrevious := f.FileType != "code"
 		s.mu.RUnlock()
 		hunks = whitespaceIgnoredHunks(hunks, status, oldPath, ignoreWhitespace, path, baseRef, repoRoot, vc, focus)
 		if hunks == nil {
 			hunks = []vcs.DiffHunk{}
 		}
-		return map[string]any{"hunks": hunks}, true
-	}
-
-	// Markdown in git mode: hunks plus base content so the frontend can
-	// render a Previous-vs-Current split (same renderers as files-mode
-	// round diffs). I/O happens outside the lock.
-	if s.Mode == "git" {
-		hunks := f.DiffHunks
-		status := f.Status
-		oldPath := f.OldPath
-		focus := s.Focus
-		s.mu.RUnlock()
-		hunks = whitespaceIgnoredHunks(hunks, status, oldPath, ignoreWhitespace, path, baseRef, repoRoot, vc, focus)
-		if hunks == nil {
-			hunks = []vcs.DiffHunk{}
+		if !withPrevious {
+			return map[string]any{"hunks": hunks}, true
 		}
 		prev := gitBaseContentForMarkdown(s, focus, path, oldPath, status, baseRef, repoRoot, vc)
 		return map[string]any{"hunks": hunks, "previous_content": prev}, true
@@ -2866,37 +3083,73 @@ func (s *Session) GetFileDiffSnapshot(path string, ignoreWhitespace bool) (map[s
 	return map[string]any{"hunks": hunks, "previous_content": prevContent}, true
 }
 
+// RepoNameFor returns the name the page shows for the session's repository:
+// the base name of its root. Plan sessions live in crit's state folder, so
+// they get none.
+func RepoNameFor(mode, root string) string {
+	if mode == "plan" || root == "" {
+		return ""
+	}
+	name := filepath.Base(root)
+	if name == "." || name == string(filepath.Separator) {
+		return ""
+	}
+	return name
+}
+
+// ShareRepoName is the repo_name sent with a shared review: RepoNameFor the
+// session's mode and root when the session is in a repository, else empty.
+// Outside a repository the root is a local folder, whose name is not sent.
+func (s *Session) ShareRepoName() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.VCS == nil {
+		return ""
+	}
+	return RepoNameFor(s.Mode, s.RepoRoot)
+}
+
 // SessionInfo returns metadata about the session for the API.
 type SessionInfo struct {
-	Mode             string            `json:"mode"` // "files" or "git"
-	VCSName          string            `json:"vcs_name,omitempty"`
-	Branch           string            `json:"branch"`
-	BaseRef          string            `json:"base_ref"`
-	BaseBranchName   string            `json:"base_branch_name,omitempty"`
-	ReviewRound      int               `json:"review_round"`
-	AvailableScopes  []string          `json:"available_scopes"`
-	Files            []SessionFileInfo `json:"files"`
-	ReviewComments   []Comment         `json:"review_comments"`
-	Cwd              string            `json:"cwd,omitempty"`
-	SessionKey       string            `json:"session_key,omitempty"`
-	Focus            Focus             `json:"focus"`
-	LastRangeFocus   *Focus            `json:"last_range_focus,omitempty"`
-	HiddenUnresolved int               `json:"hidden_unresolved"`
-	Story            *Story            `json:"story,omitempty"`
+	Mode            string            `json:"mode"` // "files" or "git"
+	VCSName         string            `json:"vcs_name,omitempty"`
+	Branch          string            `json:"branch"`
+	BaseRef         string            `json:"base_ref"`
+	BaseBranchName  string            `json:"base_branch_name,omitempty"`
+	ReviewRound     int               `json:"review_round"`
+	AvailableScopes []string          `json:"available_scopes"`
+	Files           []SessionFileInfo `json:"files"`
+	ReviewComments  []Comment         `json:"review_comments"`
+	Cwd             string            `json:"cwd,omitempty"`
+	// RepoName is the base name of the repository root. Outside a repository
+	// it is the folder of the first file (files mode) or the working
+	// directory (live and preview). The page shows it in the header and the
+	// tab title. Empty for plan sessions, whose root is crit's own folder.
+	RepoName         string `json:"repo_name,omitempty"`
+	SessionKey       string `json:"session_key,omitempty"`
+	Focus            Focus  `json:"focus"`
+	LastRangeFocus   *Focus `json:"last_range_focus,omitempty"`
+	HiddenUnresolved int    `json:"hidden_unresolved"`
+	Story            *Story `json:"story,omitempty"`
 }
 
 // SessionFileInfo is a summary of a file for the session API response.
 type SessionFileInfo struct {
-	Path         string `json:"path"`
-	OldPath      string `json:"old_path,omitempty"`
-	Status       string `json:"status"`
-	FileType     string `json:"file_type"`
+	Path     string `json:"path"`
+	OldPath  string `json:"old_path,omitempty"`
+	Status   string `json:"status"`
+	FileType string `json:"file_type"`
+	// Lang is the highlighting language a `languages` rule sets; empty
+	// leaves detection to the frontend.
+	Lang         string `json:"lang,omitempty"`
 	CommentCount int    `json:"comment_count"`
 	Additions    int    `json:"additions"`
 	Deletions    int    `json:"deletions"`
 	Lazy         bool   `json:"lazy,omitempty"`
 	Orphaned     bool   `json:"orphaned,omitempty"`
 	Generated    bool   `json:"generated,omitempty"`
+	// FileHash is the working-tree hash of a lazy (not yet loaded) file.
+	FileHash string `json:"file_hash,omitempty"`
 }
 
 // GetSessionInfo returns a snapshot of session metadata.
@@ -2929,6 +3182,7 @@ func (s *Session) GetSessionInfo() SessionInfo {
 		ReviewRound:    s.ReviewRound,
 		ReviewComments: reviewComments,
 		Cwd:            s.RepoRoot,
+		RepoName:       RepoNameFor(s.Mode, s.RepoRoot),
 		SessionKey:     s.SessionKey,
 		Focus:          s.Focus,
 		LastRangeFocus: s.LastRangeFocus,
@@ -2952,6 +3206,7 @@ func (s *Session) GetSessionInfo() SessionInfo {
 			OldPath:      f.OldPath,
 			Status:       f.Status,
 			FileType:     f.FileType,
+			Lang:         s.languages.Lang(f.Path),
 			CommentCount: visibleCount,
 			Lazy:         f.Lazy,
 			Orphaned:     f.Orphaned,
@@ -2961,6 +3216,7 @@ func (s *Session) GetSessionInfo() SessionInfo {
 			// Use pre-computed stats from git diff --numstat
 			fi.Additions = f.LazyAdditions
 			fi.Deletions = f.LazyDeletions
+			fi.FileHash = f.ListedHash
 		} else {
 			// Count additions/deletions from diff hunks
 			for _, h := range f.DiffHunks {

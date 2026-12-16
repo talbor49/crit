@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/tomasz-tomczyk/crit/internal/config"
+	"github.com/tomasz-tomczyk/crit/internal/vcs"
 )
 
 type commandDescriptor struct {
@@ -25,16 +26,20 @@ var commandRegistry = []commandDescriptor{
 	{name: "config", handler: runConfig, bareHelp: true, helpFn: config.PrintConfigHelp},
 	{name: "check", handler: func([]string) { runCheck() }, help: `Usage: crit check
 
-Check installed integrations for missing or stale configuration.`},
-	{name: "pr", handler: runPR, help: `Usage: crit pr <num|url>
+Check installed integrations for missing or stale configuration, and show
+where crit reads its config and keeps its state.`},
+	{name: "pr", handler: runPR, help: `Usage: crit pr [num|url]
 
-Open a GitHub pull request for review.`},
-	{name: "mr", handler: runMR, help: `Usage: crit mr <iid|url>
+Open a GitHub pull request for review (default: the PR for the current branch).`},
+	{name: "mr", handler: runMR, help: `Usage: crit mr [iid|url]
 
-Open a GitLab merge request for review.`},
-	{name: "pull", handler: runPull, help: `Usage: crit pull [--session <id>] [--output <dir>] [number|url]
+Open a GitLab merge request for review (default: the MR for the current branch).`},
+	{name: "pull", handler: runPull, help: `Usage: crit pull [--session <id>] [--viewed] [--output <dir>] [number|url]
 
-Fetch PR/MR comments into the local review file.`},
+Fetch PR/MR comments into the local review file.
+
+Options:
+      --viewed           Also fetch files marked viewed on the PR (GitHub only)`},
 	{name: "push", handler: runPush, help: `Usage: crit push [options] [number|url]
 
 Post local comments as a PR/MR review.
@@ -42,8 +47,13 @@ Post local comments as a PR/MR review.
 Options:
       --session <id>     Target an active review session
       --dry-run          Preview without posting
+      --viewed           Also sync files marked viewed to the PR (GitHub only)
   -e, --event <type>     comment, approve, or request-changes
   -m, --message <text>   Review-level message
+      --commit <sha>     Pin the review to the commit that was reviewed. In CI
+                         pass the PR/MR head SHA, not the merge commit. GitHub
+                         records the review (approval included) on that commit;
+                         GitLab refuses approve unless it is still the MR head
   -o, --output <dir>     Crit data root for reviews`},
 	{name: "describe", handler: runDescribe, help: `Usage: crit describe [--title <text>] [--body <text>|--file <path>|-]
        crit describe --clear
@@ -101,7 +111,8 @@ Options:
 Review a running web application in live mode.
 
 Options:
-  -p, --port <port>        Port to listen on
+  -p, --port <port>        Port or range (e.g. 47800-47819) to listen on;
+                           live mode uses two ports: the API and the proxy
       --host <host>        Host to listen on
       --public-url <url>   Advertised base URL
       --allow-unauthenticated-network
@@ -111,18 +122,18 @@ Options:
       --cdp-url <url>      Reuse cookies from Chrome DevTools
       --no-open            Do not open a browser
   -q, --quiet              On success, suppress connect/start status, tips, and session summary`},
-	{name: "preview", handler: runPreview, help: `Usage: crit preview [options] <file.html>
+	{name: "preview", handler: runPreview, help: `Usage: crit preview [options] <file.html|file.excalidraw>
 
-Review a local HTML file in preview mode.
+Review a local HTML file in preview mode. An Excalidraw scene opens as a
+canvas: hover an element to outline it, click it to comment on it.
 
 Options:
-  -p, --port <port>       Port to listen on
+  -p, --port <port>       Port or range (e.g. 47800-47819) to listen on
       --host <host>       Host to listen on
       --public-url <url>  Advertised base URL
       --allow-unauthenticated-network
                           Allow non-loopback --host or --public-url
       --no-open           Do not open a browser
-      --no-wait           Save the version and exit; do not start a review
   -q, --quiet             On success, suppress connect/start status, tips, and session summary`},
 	{name: "plan", handler: runPlan, help: `Usage: crit plan [--name <slug>] [options] <file>
        echo "content" | crit plan [--name <slug>] [options]
@@ -139,7 +150,7 @@ Options:
       --public-url <url>  Advertised base URL
       --allow-unauthenticated-network
                           Allow non-loopback --host or --public-url
-  -p, --port <port>       Port to listen on
+  -p, --port <port>       Port or range (e.g. 47800-47819) to listen on
       --no-open           Do not open a browser
       --no-wait           Save the version and exit; do not start a review
   -q, --quiet             On success, suppress connect/start status, tips, and session summary`},
@@ -154,7 +165,8 @@ Show active session IDs and review paths, daemon status, and comment counts.`},
 	{name: "resume", handler: runResume, help: `Usage: crit resume [--list | <id>] [review options]
 
 Pick a stored review to reopen. Without arguments this shows an interactive
-list of every review in ~/.crit/reviews, newest first, and reconnects to the
+list of every review in crit's state directory (~/.local/state/crit/reviews,
+or ~/.crit/reviews on existing installs), newest first, and reconnects to the
 one you choose — restarting its daemon in the directory it came from when that
 daemon has stopped. Pass a session ID to skip the picker.
 
@@ -162,7 +174,7 @@ Options:
   -l, --list               Print the list instead of opening the picker
 
 Any other option is passed through to the review, so flags like --no-open work.
-Reviews stored outside ~/.crit/reviews are not listed: reopen a plan with
+Reviews stored elsewhere are not listed: reopen a plan with
 crit plan --name <slug>, and an --output review with crit --session <id>.`},
 	{name: "stats", handler: runStats, help: `Usage: crit stats [--json]
 
@@ -170,6 +182,20 @@ Show lifetime review statistics.`},
 	{name: "cleanup", handler: runCleanup, help: `Usage: crit cleanup [--days N] [--force]
 
 Delete stale review files. The default age is seven days.`},
+	{name: "migrate-xdg", handler: runMigrateXDG, help: `Usage: crit migrate-xdg [--dry-run]
+
+Move crit's files from the old location (~/.crit.config.json and ~/.crit/)
+to the XDG folders: config, prompts, hooks and custom.css to
+$XDG_CONFIG_HOME/crit (~/.config/crit), and reviews, sessions, plans and
+stats to $XDG_STATE_HOME/crit (~/.local/state/crit). ~/.crit is removed
+once it is empty.
+
+Nothing is overwritten: if a file already exists in the new folders, nothing
+moves and crit lists what to merge by hand. Stop running reviews first
+(crit stop --all). Safe to run again.
+
+Options:
+  -n, --dry-run   Show what would move, without moving anything`},
 	{name: "plan-hook", handler: runPlanHookCommand, help: `Usage: crit plan-hook [--mode claude|codex]
 
 Run the internal plan hook.`, hidden: true},
@@ -274,7 +300,7 @@ Review:
   crit                                       Auto-detect changed files via git
   crit <file|dir> [...]                      Review specific files or directories
   crit live <url>                            Review a running web app in live mode
-  crit preview <file.html>                   Review a local HTML file in preview mode
+  crit preview <file.html|file.excalidraw>   Review an HTML file or Excalidraw canvas in preview mode
   crit --pr <num|url>                        Review a GitHub pull request
   crit --mr <iid|url>                        Review a GitLab merge request
   crit --range <base>..<head>                Review a commit range
@@ -291,8 +317,8 @@ Comments:
   crit comments [--session <id>] [--json] [--all] [review]    List unresolved comments (review-level first)
 
 Remote review sync (provider auto-detected, or set "forge" in config):
-  crit pull [--session <id>] [number|url]    Fetch PR/MR comments into the review file
-  crit push [--session <id>] [--dry-run] [number|url]  Post review comments to a PR/MR
+  crit pull [--session <id>] [--viewed] [number|url]  Fetch PR/MR comments into the review file
+  crit push [--session <id>] [--dry-run] [--viewed] [number|url]  Post review comments to a PR/MR
 
 Setup & management:
   crit install <agent>                       Install integration for an AI coding tool
@@ -301,17 +327,18 @@ Setup & management:
   crit stats [--json]                        Show lifetime review statistics
   crit stop [--all]                          Stop the daemon
   crit cleanup [--days N] [--force]          Delete stale review files (default: 7 days)
+  crit migrate-xdg [--dry-run]               Move crit's files from ~/.crit to the XDG folders
   crit config [--generate]                   Show resolved configuration
 
   Agents: %s, all
 
 Options:
-  -p, --port <port>           Port to listen on (default: random)
+  -p, --port <port>           Port or range (e.g. 47800-47819) to listen on (default: random)
       --host <host>           Listen host (default: 127.0.0.1)
       --public-url <url>      Advertised base URL (e.g. https://machine.ts.net via tailscale serve)
       --allow-unauthenticated-network
                               Allow non-loopback --host or --public-url (trusted network only; Crit has no network auth)
-  -o, --output <dir>          Crit data root for reviews (default: ~/.crit)
+  -o, --output <dir>          Crit data root for reviews (default: crit state dir)
       --no-open               Don't auto-open browser
       --no-ignore             Disable all file ignore patterns
   -q, --quiet                 On success, suppress connect/start status, tips, and session summary
@@ -324,7 +351,7 @@ Options:
 
 Environment:
   CRIT_PUBLIC_URL             Override the advertised review URL (listen address unchanged)
-  CRIT_PORT                   Override the default port
+  CRIT_PORT                   Override the default port or range
   CRIT_HOST                   Override the listen host (default 127.0.0.1)
   CRIT_ALLOW_UNAUTHENTICATED_NETWORK
                               Same as --allow-unauthenticated-network (1/true/yes/on)
@@ -332,7 +359,9 @@ Environment:
   CRIT_NO_INTEGRATION_CHECK   Disable staleness check and agent detection on startup
 
 Configuration:
-  Global: ~/.crit.config.json   Project: .crit.config.json (in repo root)
+  Global: ~/.config/crit/config.json (legacy: ~/.crit.config.json)
+  Project: .crit.config.json (in repo root)
+  Config honours $XDG_CONFIG_HOME, state (reviews, sessions) $XDG_STATE_HOME.
   Run 'crit config' to see all keys and resolved values.
 
 Learn more: https://crit.md
@@ -387,11 +416,7 @@ func printVersion() {
 		details = append(details, date)
 	}
 	if commit != "unknown" {
-		short := commit
-		if len(short) > 7 {
-			short = short[:7]
-		}
-		details = append(details, short)
+		details = append(details, vcs.ShortSHA(commit))
 	}
 	if len(details) > 0 {
 		line += " (" + strings.Join(details, ", ") + ")"

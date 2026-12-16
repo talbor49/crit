@@ -11,10 +11,10 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/tomasz-tomczyk/crit/internal/clicmd"
 	"github.com/tomasz-tomczyk/crit/internal/forge"
 	"github.com/tomasz-tomczyk/crit/internal/review"
 	"github.com/tomasz-tomczyk/crit/internal/session"
+	"github.com/tomasz-tomczyk/crit/internal/vcs"
 )
 
 type pushFlags struct {
@@ -24,59 +24,7 @@ type pushFlags struct {
 	outputDir string
 	sessionID string
 	event     string
-}
-
-func parsePushFlags(args []string) (pushFlags, error) {
-	flags := pushFlags{event: "comment"}
-	for i := 0; i < len(args); i++ {
-		switch args[i] {
-		case "--dry-run":
-			flags.dryRun = true
-		case "--message", "-m":
-			if i+1 >= len(args) {
-				return flags, fmt.Errorf("%s requires a value", args[i])
-			}
-			i++
-			flags.message = args[i]
-		case "--output", "-o":
-			if i+1 >= len(args) {
-				return flags, fmt.Errorf("%s requires a value", args[i])
-			}
-			i++
-			flags.outputDir = args[i]
-		case "--session":
-			if i+1 >= len(args) {
-				return flags, fmt.Errorf("--session requires a value")
-			}
-			i++
-			flags.sessionID = args[i]
-		case "--event", "-e":
-			if i+1 >= len(args) {
-				return flags, fmt.Errorf("%s requires a value", args[i])
-			}
-			i++
-			flags.event = strings.ToLower(args[i])
-		default:
-			if flags.spec != "" {
-				return flags, usagePushError()
-			}
-			flags.spec = args[i]
-		}
-	}
-	switch flags.event {
-	case "comment", "approve", "request-changes":
-	default:
-		return flags, fmt.Errorf("invalid --event %q (expected comment, approve, or request-changes)", flags.event)
-	}
-	if flags.event == "request-changes" && flags.message == "" {
-		return flags, fmt.Errorf("--event request-changes requires --message")
-	}
-	return flags, nil
-}
-
-func usagePushError() error {
-	fmt.Fprintln(os.Stderr, "Usage: crit push [--session <id>] [--dry-run] [--event <type>] [--message <msg>] [--output <dir>] [mr-iid|url]")
-	return clicmd.ExitError{Code: 1, Err: errors.New("exit")}
+	commit    string // --commit as given; resolved with vcs.ResolveCommitSHA
 }
 
 type pushCandidate struct {
@@ -121,15 +69,15 @@ func splitLocalMarker(body string) (string, string) {
 }
 
 func runPush(ctx context.Context, request forge.PushRequest) (forge.PushResult, error) { //nolint:gocyclo
-	flags := pushFlags{spec: request.ChangeSpec, dryRun: request.DryRun, message: request.Message, outputDir: request.OutputDir, sessionID: request.SessionID, event: request.Event}
+	flags := pushFlags{spec: request.ChangeSpec, dryRun: request.DryRun, message: request.Message, outputDir: request.OutputDir, sessionID: request.SessionID, event: request.Event, commit: request.Commit}
 	if flags.event == "" {
 		flags.event = "comment"
 	}
-	if request.Args != nil {
+	commitSHA := ""
+	if flags.commit != "" {
 		var err error
-		flags, err = parsePushFlags(request.Args)
-		if err != nil {
-			return forge.PushResult{}, err
+		if commitSHA, err = vcs.ResolveCommitSHA("", flags.commit); err != nil {
+			return forge.PushResult{}, fmt.Errorf("--commit: %w", err)
 		}
 	}
 	id, err := resolveChangeID(ctx, request.Repo, flags.spec)
@@ -145,6 +93,7 @@ func runPush(ctx context.Context, request forge.PushRequest) (forge.PushResult, 
 	if err != nil {
 		return forge.PushResult{}, err
 	}
+	saved := &pushReview{path: critPath, base: session.CloneCritJSON(cj)}
 	if err := checkGitLabSyncAllowed(cj, "crit push"); err != nil {
 		return forge.PushResult{}, err
 	}
@@ -156,8 +105,19 @@ func runPush(ctx context.Context, request forge.PushRequest) (forge.PushResult, 
 	if err != nil {
 		return forge.PushResult{}, err
 	}
-	candidates, skipped := collectPushCandidates(cj, mr.DiffRefs.HeadSHA)
+	// Checked before any edit, delete, or draft so a bad --commit posts nothing.
+	refs, err := pushDiffRefs(ctx, repo, id, mr, commitSHA, flags.event)
+	if err != nil {
+		return forge.PushResult{}, err
+	}
+	// refs.HeadSHA is the pinned commit when --commit is set: only comments
+	// written against that commit have line numbers that fit its diff, the
+	// same rule GitHub's push uses (see github.RunPush).
+	candidates, skipped := collectPushCandidates(cj, refs.HeadSHA)
 	if flags.dryRun {
+		if commitSHA != "" {
+			fmt.Printf("Review pinned to commit %s.\n", commitSHA)
+		}
 		fmt.Printf("GitLab MR !%d: %d new comments/replies, %d skipped; event=%s\n", id.Number, len(candidates), skipped, flags.event)
 		return forge.PushResult{}, nil
 	}
@@ -178,7 +138,7 @@ func runPush(ctx context.Context, request forge.PushRequest) (forge.PushResult, 
 	result.Edited = edited
 	if err != nil {
 		if edited > 0 {
-			err = savePartialGitLabPush(critPath, cj, err)
+			err = savePartialGitLabPush(saved, cj, err)
 		}
 		return result, err
 	}
@@ -186,17 +146,17 @@ func runPush(ctx context.Context, request forge.PushRequest) (forge.PushResult, 
 	result.Deleted = deleted
 	if err != nil {
 		if result.Edited+deleted > 0 {
-			err = savePartialGitLabPush(critPath, cj, err)
+			err = savePartialGitLabPush(saved, cj, err)
 		}
 		return result, err
 	}
 	if result.Edited+result.Deleted > 0 {
-		if err := review.SaveCritJSON(critPath, cj); err != nil {
+		if err := saved.save(&cj); err != nil {
 			return result, err
 		}
 	}
 
-	created, replies, err := stageDraftNotes(ctx, repo, id, mr.DiffRefs, candidates, existingDrafts)
+	created, replies, err := stageDraftNotes(ctx, repo, id, refs, candidates, existingDrafts)
 	if err != nil {
 		return result, fmt.Errorf("GitLab draft review remains unpublished: %w", err)
 	}
@@ -207,12 +167,12 @@ func runPush(ctx context.Context, request forge.PushRequest) (forge.PushResult, 
 		result.Resolved = resolved
 		if resolveErr != nil {
 			if result.Edited+result.Deleted+resolved > 0 {
-				resolveErr = savePartialGitLabPush(critPath, cj, resolveErr)
+				resolveErr = savePartialGitLabPush(saved, cj, resolveErr)
 			}
 			return result, resolveErr
 		}
 		if resolved > 0 {
-			if err := review.SaveCritJSON(critPath, cj); err != nil {
+			if err := saved.save(&cj); err != nil {
 				return result, err
 			}
 		}
@@ -235,24 +195,30 @@ func runPush(ctx context.Context, request forge.PushRequest) (forge.PushResult, 
 		}
 		return result, fmt.Errorf("publishing GitLab draft review: %w", err)
 	}
-	if err := refreshGitLabIDs(ctx, repo, id, critPath, &cj); err != nil {
+	if err := refreshGitLabIDs(ctx, repo, id, mr, saved, &cj); err != nil {
 		return result, err
 	}
 	resolved, err := syncGitLabResolution(ctx, repo, id, &cj)
 	result.Resolved = resolved
 	if err != nil {
 		if resolved > 0 {
-			err = savePartialGitLabPush(critPath, cj, err)
+			err = savePartialGitLabPush(saved, cj, err)
 		}
 		return result, err
 	}
 	if resolved > 0 {
-		if err := review.SaveCritJSON(critPath, cj); err != nil {
+		if err := saved.save(&cj); err != nil {
 			return result, err
 		}
 	}
 	if flags.event == "approve" {
-		if _, err := runAPI(ctx, repo.Host, projectEndpoint(id, "/approve"), "POST", map[string]any{"sha": mr.DiffRefs.HeadSHA}); err != nil {
+		// GitLab answers 409 when sha is no longer the MR head, so an approval
+		// never lands on commits nobody reviewed. pushDiffRefs already checked
+		// this; the 409 covers a push that lands while drafts are published.
+		if _, err := runAPI(ctx, repo.Host, projectEndpoint(id, "/approve"), "POST", map[string]any{"sha": refs.HeadSHA}); err != nil {
+			if isConflictAPIError(err) {
+				return result, fmt.Errorf("comments published, but MR !%d head moved past %s; approval not submitted: %w", id.Number, vcs.ShortSHA(refs.HeadSHA), err)
+			}
 			return result, fmt.Errorf("comments published, but GitLab approval failed: %w", err)
 		}
 	}
@@ -265,8 +231,65 @@ func runPush(ctx context.Context, request forge.PushRequest) (forge.PushResult, 
 	return result, nil
 }
 
-func savePartialGitLabPush(path string, cj session.CritJSON, operationErr error) error {
-	if err := review.SaveCritJSON(path, cj); err != nil {
+// mrVersion is one entry of GitLab's merge request versions API: the diff
+// GitLab recorded for each push to the MR.
+type mrVersion struct {
+	HeadCommitSHA  string `json:"head_commit_sha"`
+	BaseCommitSHA  string `json:"base_commit_sha"`
+	StartCommitSHA string `json:"start_commit_sha"`
+}
+
+// pushDiffRefs returns the diff_refs that new diff notes are positioned
+// against. Without --commit (commitSHA == "") that is the MR's current diff.
+// With --commit it is the MR version whose head is that commit, so line
+// numbers from the review land on the diff that was reviewed. An approval
+// must be for the current head: approving an older commit would approve code
+// nobody reviewed, so that fails here, before anything is posted.
+func pushDiffRefs(ctx context.Context, repo forge.RepoContext, id forge.ChangeID, mr mrRaw, commitSHA, event string) (diffRefs, error) {
+	if commitSHA == "" {
+		return mr.DiffRefs, nil
+	}
+	if strings.EqualFold(commitSHA, mr.DiffRefs.HeadSHA) {
+		return mr.DiffRefs, nil
+	}
+	if event == "approve" {
+		return diffRefs{}, fmt.Errorf("MR !%d head moved past %s (now %s); approval not submitted and nothing was posted",
+			id.Number, vcs.ShortSHA(commitSHA), vcs.ShortSHA(mr.DiffRefs.HeadSHA))
+	}
+	version, err := findMRVersion(ctx, repo, id, commitSHA)
+	if err != nil {
+		return diffRefs{}, err
+	}
+	return diffRefs{BaseSHA: version.BaseCommitSHA, StartSHA: version.StartCommitSHA, HeadSHA: version.HeadCommitSHA}, nil
+}
+
+// findMRVersion pages through the MR's versions (newest first) for the one
+// whose head is commitSHA.
+func findMRVersion(ctx context.Context, repo forge.RepoContext, id forge.ChangeID, commitSHA string) (mrVersion, error) {
+	const perPage = 100
+	for page := 1; ; page++ {
+		endpoint := fmt.Sprintf("%s/versions?per_page=%d&page=%d", projectEndpoint(id, ""), perPage, page)
+		out, err := runAPI(ctx, repo.Host, endpoint, "GET", nil)
+		if err != nil {
+			return mrVersion{}, fmt.Errorf("listing MR !%d versions: %w", id.Number, err)
+		}
+		var batch []mrVersion
+		if err := json.Unmarshal(out, &batch); err != nil {
+			return mrVersion{}, fmt.Errorf("parsing GitLab merge request versions: %w", err)
+		}
+		for _, version := range batch {
+			if strings.EqualFold(version.HeadCommitSHA, commitSHA) && version.BaseCommitSHA != "" && version.StartCommitSHA != "" {
+				return version, nil
+			}
+		}
+		if len(batch) < perPage {
+			return mrVersion{}, fmt.Errorf("commit %s is not a version of MR !%d; nothing was posted", vcs.ShortSHA(commitSHA), id.Number)
+		}
+	}
+}
+
+func savePartialGitLabPush(saved *pushReview, cj session.CritJSON, operationErr error) error {
+	if err := saved.save(&cj); err != nil {
 		return errors.Join(operationErr, fmt.Errorf("persisting successful GitLab operations: %w", err))
 	}
 	return operationErr
@@ -502,7 +525,7 @@ func reviewerState(event string) string {
 	return "reviewed"
 }
 
-func refreshGitLabIDs(ctx context.Context, repo forge.RepoContext, id forge.ChangeID, critPath string, cj *session.CritJSON) error {
+func refreshGitLabIDs(ctx context.Context, repo forge.RepoContext, id forge.ChangeID, mr mrRaw, saved *pushReview, cj *session.CritJSON) error {
 	discussions, err := fetchAllDiscussions(ctx, repo, id)
 	if err != nil {
 		return fmt.Errorf("review published but could not refresh GitLab discussion IDs: %w", err)
@@ -510,16 +533,44 @@ func refreshGitLabIDs(ctx context.Context, repo forge.RepoContext, id forge.Chan
 	// Stamp imported threads with this MR's focus key even when no daemon is
 	// probing (headless `crit push`). Falling back to ResolvePullScope alone
 	// can yield DiffScope-only scope and stamp foreign notes as range:.. .
-	scope := session.InheritedScope{
-		Forge:        string(forge.GitLab),
-		ChangeNumber: id.Number,
-		DiffScope:    "layer",
-	}
-	if probed := session.ResolvePullScope(cj); probed.ChangeNumber > 0 || probed.HeadSHA != "" {
-		scope = probed
+	scope := session.ResolvePullScope(cj)
+	if scope.ChangeNumber == 0 && scope.HeadSHA == "" {
+		// Rebuild the key the way the daemon's MR focus does (Provider.Get):
+		// target project path on the same host, or the page hides the notes.
+		target := projectRef(ctx, repo.Host, mr.TargetProjectID)
+		if target.Project == "" {
+			fmt.Fprintf(os.Stderr, "Warning: could not read the GitLab project for MR !%d; imported notes may not show in a later `crit --mr %d` review\n", id.Number, id.Number)
+		}
+		scope = session.InheritedScope{
+			Forge:             string(forge.GitLab),
+			ChangeNumber:      id.Number,
+			DiffScope:         "layer",
+			RemoteBaseProject: target.Project,
+			RemoteHost:        target.Host,
+		}
 	}
 	mergeDiscussions(cj, discussions, scope)
-	return review.SaveCritJSON(critPath, *cj)
+	return saved.save(cj)
+}
+
+// pushReview saves the review copy runPush loaded before its network calls.
+// Each save keeps what other writers (the daemon, crit comment) saved in the
+// meantime, see session.SaveCritJSONMerged.
+type pushReview struct {
+	path string
+	base session.CritJSON
+}
+
+// save merges cj into the review file and replaces cj with what was saved,
+// so later push steps build on other writers' changes too.
+func (r *pushReview) save(cj *session.CritJSON) error {
+	merged, err := session.SaveCritJSONMerged(r.path, r.base, *cj)
+	if err != nil {
+		return err
+	}
+	*cj = merged
+	r.base = session.CloneCritJSON(merged)
+	return nil
 }
 
 func pushGitLabEdits(ctx context.Context, repo forge.RepoContext, id forge.ChangeID, cj *session.CritJSON) (int, error) {

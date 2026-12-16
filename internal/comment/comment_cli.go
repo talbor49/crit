@@ -2,6 +2,7 @@ package comment
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -32,8 +33,9 @@ func isAbsoluteOrTraversal(p string) bool {
 
 // checkCommentCLIAllowed returns an error if the review at critPath is a
 // live or preview review. Those reviews pin DOM elements, so the file/line
-// form does not apply. --selector adds a pin instead.
-func checkCommentCLIAllowed(critPath string) error {
+// form does not apply. --selector adds a pin instead. form names the
+// comment the user tried to add (see commentFormFor).
+func checkCommentCLIAllowed(critPath, form string) error {
 	data, err := os.ReadFile(review.ReviewPathsFor(critPath).Review)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -46,22 +48,56 @@ func checkCommentCLIAllowed(critPath string) error {
 		return nil //nolint:nilerr // malformed review file: do not block CLI
 	}
 	if cj.ReviewType == "live" || cj.ReviewType == "preview" {
-		return fmt.Errorf("crit comment <path>:<line> is not supported for %s reviews; use: crit comment --selector <css> [--route <path>] <body>", cj.ReviewType)
+		return fmt.Errorf("%s is not supported for %s reviews; use: crit comment --selector <css> [--route <path>] <body>", form, cj.ReviewType)
 	}
 	return nil
+}
+
+// Comment forms named in the live/preview rejection, so the error matches
+// what the user ran.
+const (
+	formReviewComment = "a review-level comment (crit comment <body>)"
+	formFileComment   = "a file comment (crit comment <path> <body>)"
+	formLineComment   = "a line comment (crit comment <path>:<line> <body>)"
+)
+
+// commentFormFor names the comment form args would create. args has at
+// least one element.
+func commentFormFor(args []string) string {
+	if len(args) == 1 {
+		return formReviewComment
+	}
+	loc := args[0]
+	if i := strings.LastIndex(loc, ":"); i > 0 && looksLikeLineSpec(loc[i+1:]) {
+		return formLineComment
+	}
+	return formFileComment
+}
+
+// bulkEntryForm names the comment form a JSON entry without a selector would
+// create, in the same words as commentFormFor.
+func bulkEntryForm(e BulkCommentEntry) string {
+	switch {
+	case e.Line > 0 || e.LineSpec != "":
+		return formLineComment
+	case e.File != "" || e.Path != "":
+		return formFileComment
+	default:
+		return formReviewComment
+	}
 }
 
 // appendCommentScoped adds a comment to the session.CritJSON struct in memory with
 // HeadSHA / DiffScope stamping. Does not write to disk.
 // scope.DiffScope == "" produces today's working-tree behavior.
-func appendCommentScoped(cj *session.CritJSON, filePath string, startLine, endLine int, body, author, userID string, scope session.InheritedScope) {
-	appendQuotedCommentScoped(cj, filePath, startLine, endLine, body, "", nil, author, userID, scope)
+func appendCommentScoped(cj *session.CritJSON, filePath string, startLine, endLine int, body, author, userID string, scope session.InheritedScope) string {
+	return appendQuotedCommentScoped(cj, filePath, startLine, endLine, body, "", nil, author, userID, scope)
 }
 
 // appendQuotedCommentScoped is appendCommentScoped for a comment on part of
 // the line range: quote is the selected text and quoteOffset, when set, its
 // position as the web UI records it (see session.Comment.QuoteOffset).
-func appendQuotedCommentScoped(cj *session.CritJSON, filePath string, startLine, endLine int, body, quote string, quoteOffset *int, author, userID string, scope session.InheritedScope) {
+func appendQuotedCommentScoped(cj *session.CritJSON, filePath string, startLine, endLine int, body, quote string, quoteOffset *int, author, userID string, scope session.InheritedScope) string {
 	now := time.Now().UTC().Format(time.RFC3339)
 	cj.UpdatedAt = now
 
@@ -91,6 +127,7 @@ func appendQuotedCommentScoped(cj *session.CritJSON, filePath string, startLine,
 	}, scope.AsFocus())
 	cf.Comments = append(cf.Comments, c)
 	cj.Files[filePath] = cf
+	return c.ID
 }
 
 // readAnchorFromDisk reads the file from disk and extracts lines startLine..endLine
@@ -203,25 +240,41 @@ func addCommentToCritJSONScoped(filePath string, startLine, endLine int, body, a
 	if err != nil {
 		return err
 	}
-	return addCommentToCritJSONAtPath(filePath, startLine, endLine, body, author, userID, critPath, scope)
+	_, err = addCommentToCritJSONAtPath(filePath, startLine, endLine, body, author, userID, critPath, scope)
+	return err
 }
 
-func addCommentToCritJSONAtPath(filePath string, startLine, endLine int, body, author, userID, critPath string, scope session.InheritedScope) error {
+func addCommentToCritJSONAtPath(filePath string, startLine, endLine int, body, author, userID, critPath string, scope session.InheritedScope) (string, error) {
 	if isAbsoluteOrTraversal(filePath) {
-		return fmt.Errorf("path %q must be relative and within the repository", filePath)
+		return "", fmt.Errorf("path %q must be relative and within the repository", filePath)
 	}
 	cleaned := filepath.Clean(filePath)
 	// Review JSON is a cross-platform artefact (synced via crit-web, GitHub, share),
 	// so paths are stored with forward slashes regardless of host OS.
 	cleaned = filepath.ToSlash(cleaned)
 
-	cj, err := review.LoadCritJSON(critPath)
-	if err != nil {
-		return err
-	}
+	var id string
+	err := updateCritJSON(critPath, func(cj *session.CritJSON) error {
+		id = appendCommentScoped(cj, cleaned, startLine, endLine, body, author, userID, scope)
+		return nil
+	})
+	return id, err
+}
 
-	appendCommentScoped(&cj, cleaned, startLine, endLine, body, author, userID, scope)
-	return review.SaveCritJSON(critPath, cj)
+// updateCritJSON loads the review file, applies fn and saves the result,
+// holding the review write lock so a running daemon's save cannot interleave.
+// Nothing is saved when fn fails.
+func updateCritJSON(critPath string, fn func(*session.CritJSON) error) error {
+	return session.WithReviewWriteLock(critPath, func() error {
+		cj, err := review.LoadCritJSON(critPath)
+		if err != nil {
+			return err
+		}
+		if err := fn(&cj); err != nil {
+			return err
+		}
+		return review.SaveCritJSON(critPath, cj)
+	})
 }
 
 // addReplyToCritJSON adds a reply to an existing comment in the review file.
@@ -238,31 +291,43 @@ func addReplyToCritJSONAtPath(commentID, body, author, userID string, resolve bo
 	return addReplyToCritJSONAtPathWithRedirect(commentID, body, author, userID, resolve, critPath, filterPath, true)
 }
 
+// errNoRedirect reports that the review file found by comment ID could not
+// take the reply either, so the caller returns the original error.
+var errNoRedirect = errors.New("reply not added to redirected review")
+
 func addReplyToCritJSONAtPathWithRedirect(commentID, body, author, userID string, resolve bool, critPath string, filterPath string, allowRedirect bool) error {
-	cj, err := review.LoadCritJSON(critPath)
+	var replyErr error
+	err := updateCritJSON(critPath, func(cj *session.CritJSON) error {
+		replyErr = appendReply(cj, commentID, body, author, userID, resolve, filterPath)
+		return replyErr
+	})
+	if replyErr == nil {
+		return err
+	}
+	// Only fall back to scanning when the comment genuinely wasn't found.
+	// Don't fall back for ambiguity errors ("found in multiple files").
+	if !allowRedirect || !strings.Contains(replyErr.Error(), "not found") {
+		return replyErr
+	}
+	altPath, err := review.FindReviewFileByCommentID(commentID, critPath)
+	if err != nil {
+		return replyErr
+	}
+	err = session.WithReviewWriteLock(altPath, func() error {
+		altCJ, err := review.LoadCritJSON(altPath)
+		if err != nil || appendReply(&altCJ, commentID, body, author, userID, resolve, filterPath) != nil {
+			return errNoRedirect // the caller shows the original "not found"
+		}
+		return review.SaveCritJSON(altPath, altCJ)
+	})
+	if errors.Is(err, errNoRedirect) {
+		return replyErr // return original error
+	}
 	if err != nil {
 		return err
 	}
-
-	if err := appendReply(&cj, commentID, body, author, userID, resolve, filterPath); err != nil {
-		// Only fall back to scanning when the comment genuinely wasn't found.
-		// Don't fall back for ambiguity errors ("found in multiple files").
-		if allowRedirect && strings.Contains(err.Error(), "not found") {
-			if altPath, err2 := review.FindReviewFileByCommentID(commentID, critPath); err2 == nil {
-				altCJ, loadErr := review.LoadCritJSON(altPath)
-				if loadErr != nil {
-					return err // return original error
-				}
-				if replyErr := appendReply(&altCJ, commentID, body, author, userID, resolve, filterPath); replyErr != nil {
-					return err // return original error
-				}
-				fmt.Fprintf(os.Stderr, "Note: comment %s found in %s (not the resolved review file)\n", commentID, filepath.Base(altPath))
-				return review.SaveCritJSON(altPath, altCJ)
-			}
-		}
-		return err
-	}
-	return review.SaveCritJSON(critPath, cj)
+	fmt.Fprintf(os.Stderr, "Note: comment %s found in %s (not the resolved review file)\n", commentID, filepath.Base(altPath))
+	return nil
 }
 
 // BulkCommentEntry represents one entry in a bulk comment JSON array.
@@ -333,7 +398,8 @@ func (e *BulkCommentEntry) UnmarshalJSON(data []byte) error {
 // processBulkEntry routes a single bulk comment entry to the appropriate
 // authoring helper. globalAuthor is used when an entry doesn't specify its own
 // author. scope is stamped on every authored comment (empty = today's behavior).
-func processBulkEntry(cj *session.CritJSON, i int, e BulkCommentEntry, globalAuthor, globalUserID string, scope session.InheritedScope) error {
+// pages caches live page fetches for pins across the bulk run.
+func processBulkEntry(cj *session.CritJSON, i int, e BulkCommentEntry, globalAuthor, globalUserID string, scope session.InheritedScope, pages livePageCache) error {
 	if e.Body == "" {
 		return fmt.Errorf("entry %d: body is required", i)
 	}
@@ -351,7 +417,7 @@ func processBulkEntry(cj *session.CritJSON, i int, e BulkCommentEntry, globalAut
 	}
 
 	if e.pinSelector() != "" || e.pinRoute() != "" || cj.ReviewType == "live" || cj.ReviewType == "preview" {
-		return processBulkPinOrDOMReview(cj, i, e, author, userID)
+		return processBulkPinOrDOMReview(cj, i, e, author, userID, pages)
 	}
 
 	if e.Scope == "review" || (e.File == "" && e.Path == "" && e.Line <= 0 && e.LineSpec == "") {
@@ -374,9 +440,9 @@ func processBulkReply(cj *session.CritJSON, i int, e BulkCommentEntry, author, u
 	return nil
 }
 
-func processBulkPinOrDOMReview(cj *session.CritJSON, i int, e BulkCommentEntry, author, userID string) error {
+func processBulkPinOrDOMReview(cj *session.CritJSON, i int, e BulkCommentEntry, author, userID string, pages livePageCache) error {
 	if e.pinSelector() == "" && e.pinRoute() == "" {
-		return fmt.Errorf("entry %d: selector is required for %s reviews (crit comment --selector <css> <body>)", i, cj.ReviewType)
+		return fmt.Errorf("entry %d: %s is not supported for %s reviews; set \"selector\" on the entry (the JSON form of --selector)", i, bulkEntryForm(e), cj.ReviewType)
 	}
 	if e.File != "" || e.Path != "" || e.Line > 0 || e.LineSpec != "" {
 		return fmt.Errorf("entry %d: selector cannot be combined with a file or line", i)
@@ -384,7 +450,7 @@ func processBulkPinOrDOMReview(cj *session.CritJSON, i int, e BulkCommentEntry, 
 	if hasQuote(e) {
 		return fmt.Errorf("entry %d: quote is not valid on a pin", i)
 	}
-	if _, err := appendPin(cj, e.pinSelector(), e.pinRoute(), e.Body, author, userID); err != nil {
+	if _, err := appendPin(cj, e.pinSelector(), e.pinRoute(), e.Body, author, userID, pages); err != nil {
 		return fmt.Errorf("entry %d: %w", i, err)
 	}
 	return nil
@@ -420,21 +486,15 @@ func processBulkFileOrLineEntry(cj *session.CritJSON, i int, e BulkCommentEntry,
 	// Normalize for cross-platform storage — see addCommentToCritJSONScoped.
 	cleaned := filepath.ToSlash(filepath.Clean(normalizedPath))
 
-	isFileLevel := e.Scope == "file" || (e.Line <= 0 && e.LineSpec == "" && e.Path != "" && e.File == "")
-	if isFileLevel && hasQuote(e) {
-		return fmt.Errorf("entry %d: quote needs a line comment", i)
-	}
-
-	if e.Scope == "file" {
+	if e.Scope == "file" || (e.Line <= 0 && e.LineSpec == "" && e.Path != "" && e.File == "") {
+		if hasQuote(e) {
+			return fmt.Errorf("entry %d: quote needs a line comment", i)
+		}
 		appendFileCommentScoped(cj, cleaned, e.Body, author, userID, scope)
 		return nil
 	}
 
 	if e.Line <= 0 && e.LineSpec == "" {
-		if e.Path != "" && e.File == "" {
-			appendFileCommentScoped(cj, cleaned, e.Body, author, userID, scope)
-			return nil
-		}
 		return fmt.Errorf("entry %d: line must be > 0", i)
 	}
 
@@ -518,28 +578,54 @@ func bulkAddCommentsToCritJSONAtPathWithRedirect(entries []BulkCommentEntry, glo
 	if len(entries) == 0 {
 		return fmt.Errorf("no comment entries provided")
 	}
-	primary, err := review.LoadCritJSON(primaryPath)
-	if err != nil {
-		return err
+	// Fetch live pages before taking the lock; see prefetchLivePages.
+	pages := prefetchLivePages(primaryPath, bulkPinRoutes(entries))
+	apply := func(cj *session.CritJSON) error {
+		for i, e := range entries {
+			if err := processBulkEntry(cj, i, e, globalAuthor, globalUserID, scope, pages); err != nil {
+				return err
+			}
+		}
+		return nil
 	}
 
-	targetPath, targetCJ, redirected, err := resolveBulkTargetWithRedirect(entries, primaryPath, primary, allowRedirect)
-	if err != nil {
-		return err
-	}
-
-	for i, e := range entries {
-		if err := processBulkEntry(&targetCJ, i, e, globalAuthor, globalUserID, scope); err != nil {
+	var targetPath string
+	var redirected bool
+	err := session.WithReviewWriteLock(primaryPath, func() error {
+		primary, err := review.LoadCritJSON(primaryPath)
+		if err != nil {
 			return err
 		}
-	}
-
-	if err := review.SaveCritJSON(targetPath, targetCJ); err != nil {
+		var targetCJ session.CritJSON
+		targetPath, targetCJ, redirected, err = resolveBulkTargetWithRedirect(entries, primaryPath, primary, allowRedirect)
+		if err != nil || redirected {
+			return err
+		}
+		if err := apply(&targetCJ); err != nil {
+			return err
+		}
+		return review.SaveCritJSON(primaryPath, targetCJ)
+	})
+	if err != nil || !redirected {
 		return err
 	}
-	if redirected {
-		fmt.Fprintf(os.Stderr, "Note: replies routed to %s (not the cwd-resolved review file)\n", filepath.Base(targetPath))
+
+	// The replies belong to another review. Release the primary lock and
+	// reload the target under its own lock before changing it.
+	err = session.WithReviewWriteLock(targetPath, func() error {
+		targetCJ, err := review.LoadCritJSON(targetPath)
+		if err != nil {
+			return fmt.Errorf("load %s: %w", filepath.Base(targetPath), err)
+		}
+		if err := apply(&targetCJ); err != nil {
+			return err
+		}
+		return review.SaveCritJSON(targetPath, targetCJ)
+	})
+	if err != nil {
+		return err
 	}
+	fmt.Fprintf(os.Stderr, "Note: replies routed to %s (not the cwd-resolved review file)\n", filepath.Base(targetPath))
 	return nil
 }
 
@@ -620,17 +706,17 @@ func addReviewCommentToCritJSONScoped(body, author, userID, outputDir string, sc
 	if err != nil {
 		return err
 	}
-	return addReviewCommentToCritJSONAtPath(body, author, userID, critPath, scope)
+	_, err = addReviewCommentToCritJSONAtPath(body, author, userID, critPath, scope)
+	return err
 }
 
-func addReviewCommentToCritJSONAtPath(body, author, userID, critPath string, scope session.InheritedScope) error {
-	cj, err := review.LoadCritJSON(critPath)
-	if err != nil {
-		return err
-	}
-
-	appendReviewCommentScoped(&cj, body, author, userID, scope)
-	return review.SaveCritJSON(critPath, cj)
+func addReviewCommentToCritJSONAtPath(body, author, userID, critPath string, scope session.InheritedScope) (string, error) {
+	var id string
+	err := updateCritJSON(critPath, func(cj *session.CritJSON) error {
+		id = appendReviewCommentScoped(cj, body, author, userID, scope)
+		return nil
+	})
+	return id, err
 }
 
 // addFileCommentToCritJSONScoped adds a file-level comment to the review file
@@ -640,30 +726,30 @@ func addFileCommentToCritJSONScoped(filePath, body, author, userID, outputDir st
 	if err != nil {
 		return err
 	}
-	return addFileCommentToCritJSONAtPath(filePath, body, author, userID, critPath, scope)
+	_, err = addFileCommentToCritJSONAtPath(filePath, body, author, userID, critPath, scope)
+	return err
 }
 
-func addFileCommentToCritJSONAtPath(filePath, body, author, userID, critPath string, scope session.InheritedScope) error {
+func addFileCommentToCritJSONAtPath(filePath, body, author, userID, critPath string, scope session.InheritedScope) (string, error) {
 	if isAbsoluteOrTraversal(filePath) {
-		return fmt.Errorf("path %q must be relative and within the repository", filePath)
+		return "", fmt.Errorf("path %q must be relative and within the repository", filePath)
 	}
 	cleaned := filepath.Clean(filePath)
 	// Review JSON is a cross-platform artefact (synced via crit-web, GitHub, share),
 	// so paths are stored with forward slashes regardless of host OS.
 	cleaned = filepath.ToSlash(cleaned)
 
-	cj, err := review.LoadCritJSON(critPath)
-	if err != nil {
-		return err
-	}
-
-	appendFileCommentScoped(&cj, cleaned, body, author, userID, scope)
-	return review.SaveCritJSON(critPath, cj)
+	var id string
+	err := updateCritJSON(critPath, func(cj *session.CritJSON) error {
+		id = appendFileCommentScoped(cj, cleaned, body, author, userID, scope)
+		return nil
+	})
+	return id, err
 }
 
 // appendReviewCommentScoped adds a review-level comment to the session.CritJSON struct
 // in memory, stamping DiffScope/HeadSHA from scope.
-func appendReviewCommentScoped(cj *session.CritJSON, body, author, userID string, scope session.InheritedScope) {
+func appendReviewCommentScoped(cj *session.CritJSON, body, author, userID string, scope session.InheritedScope) string {
 	now := time.Now().UTC().Format(time.RFC3339)
 	cj.UpdatedAt = now
 
@@ -677,11 +763,12 @@ func appendReviewCommentScoped(cj *session.CritJSON, body, author, userID string
 		UpdatedAt: now,
 	}, scope.AsFocus())
 	cj.ReviewComments = append(cj.ReviewComments, c)
+	return c.ID
 }
 
 // appendFileCommentScoped adds a file-level comment (scope: "file", lines: 0)
 // to the session.CritJSON struct in memory, stamping DiffScope/HeadSHA from scope.
-func appendFileCommentScoped(cj *session.CritJSON, filePath, body, author, userID string, scope session.InheritedScope) {
+func appendFileCommentScoped(cj *session.CritJSON, filePath, body, author, userID string, scope session.InheritedScope) string {
 	now := time.Now().UTC().Format(time.RFC3339)
 	cj.UpdatedAt = now
 
@@ -704,4 +791,5 @@ func appendFileCommentScoped(cj *session.CritJSON, filePath, body, author, userI
 	}, scope.AsFocus())
 	cf.Comments = append(cf.Comments, c)
 	cj.Files[filePath] = cf
+	return c.ID
 }

@@ -1,6 +1,7 @@
 package comment
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -22,22 +23,78 @@ const pinOuterHTMLMax = 2048
 // tag chain the browser agent would. Tests replace it.
 var readLivePageHTML = readLivePageHTMLDefault
 
-func enrichPinAnchor(cj *session.CritJSON, anchor *session.DOMAnchor) error {
-	if _, err := cascadia.Parse(anchor.CSSSelector); err != nil {
+// livePageCache holds the live pages fetched in one CLI run, keyed by origin
+// and route, so a bulk run with many pins on one page fetches it once. A nil
+// cache fetches every time.
+type livePageCache map[livePageKey]livePageResult
+
+type livePageKey struct {
+	origin string
+	route  string
+}
+
+type livePageResult struct {
+	data []byte
+	err  error
+}
+
+func (c livePageCache) read(origin, route string) ([]byte, error) {
+	if c == nil {
+		return readLivePageHTML(origin, route)
+	}
+	key := livePageKey{origin: origin, route: route}
+	if r, ok := c[key]; ok {
+		return r.data, r.err
+	}
+	data, err := readLivePageHTML(origin, route)
+	c[key] = livePageResult{data: data, err: err}
+	return data, err
+}
+
+// prefetchLivePages fetches the pages that pins on routes will read, before
+// the caller takes review.lock. The fetch can take up to its timeout, and a
+// daemon save waits on that lock the whole time. It reads the review file
+// without the lock only to learn its type and origin, and only reads: no
+// migration and no defaults for a missing file. When the file does not read
+// or parse, or the review is not live, the cache stays empty and the locked
+// update handles it as before. A page missing from the cache is still
+// fetched on first use.
+func prefetchLivePages(critPath string, routes []string) livePageCache {
+	pages := livePageCache{}
+	if len(routes) == 0 {
+		return pages
+	}
+	data, err := session.ReadFileShared(session.ReviewPathsFor(critPath).Review)
+	if err != nil {
+		return pages
+	}
+	var cj session.CritJSON
+	if err := json.Unmarshal(data, &cj); err != nil || cj.ReviewType != "live" {
+		return pages
+	}
+	for _, route := range routes {
+		_, _ = pages.read(cj.Origin, normalizePinRoute(cj.ReviewType, route, cj.Origin))
+	}
+	return pages
+}
+
+func enrichPinAnchor(cj *session.CritJSON, anchor *session.DOMAnchor, pages livePageCache) error {
+	sel, err := cascadia.Parse(anchor.CSSSelector)
+	if err != nil {
 		return fmt.Errorf("invalid selector %q", anchor.CSSSelector)
 	}
 	switch cj.ReviewType {
 	case "preview":
-		return enrichPreviewAnchor(cj, anchor)
+		return enrichPreviewAnchor(cj, anchor, sel)
 	case "live":
-		enrichLiveAnchor(cj, anchor)
+		enrichLiveAnchor(cj, anchor, sel, pages)
 		return nil
 	default:
 		return fmt.Errorf("--selector is only supported for live and preview reviews")
 	}
 }
 
-func enrichPreviewAnchor(cj *session.CritJSON, anchor *session.DOMAnchor) error {
+func enrichPreviewAnchor(cj *session.CritJSON, anchor *session.DOMAnchor, sel cascadia.Sel) error {
 	filePath, err := previewHTMLFile(cj, anchor.Pathname)
 	if err != nil {
 		return err
@@ -46,7 +103,7 @@ func enrichPreviewAnchor(cj *session.CritJSON, anchor *session.DOMAnchor) error 
 	if err != nil {
 		return fmt.Errorf("reading preview file: %w", err)
 	}
-	if err := fillAnchorFromHTML(anchor, data); err != nil {
+	if err := fillAnchorFromHTML(anchor, sel, data); err != nil {
 		return fmt.Errorf("selector %q not found in %s", anchor.CSSSelector, filePath)
 	}
 	return nil
@@ -57,9 +114,9 @@ func enrichPreviewAnchor(cj *session.CritJSON, anchor *session.DOMAnchor) error 
 // a pin: a tag in the selector (button#save) is enough for the browser to
 // attach it. A selector that matches nothing static and has no tag is stored
 // as-is and still shows in the comment list.
-func enrichLiveAnchor(cj *session.CritJSON, anchor *session.DOMAnchor) {
-	if data, err := readLivePageHTML(cj.Origin, anchor.Pathname); err == nil && len(data) > 0 {
-		if err := fillAnchorFromHTML(anchor, data); err == nil {
+func enrichLiveAnchor(cj *session.CritJSON, anchor *session.DOMAnchor, sel cascadia.Sel, pages livePageCache) {
+	if data, err := pages.read(cj.Origin, anchor.Pathname); err == nil && len(data) > 0 {
+		if err := fillAnchorFromHTML(anchor, sel, data); err == nil {
 			return
 		}
 	}
@@ -68,12 +125,8 @@ func enrichLiveAnchor(cj *session.CritJSON, anchor *session.DOMAnchor) {
 	}
 }
 
-func fillAnchorFromHTML(anchor *session.DOMAnchor, page []byte) error {
+func fillAnchorFromHTML(anchor *session.DOMAnchor, sel cascadia.Sel, page []byte) error {
 	doc, err := html.Parse(strings.NewReader(string(page)))
-	if err != nil {
-		return err
-	}
-	sel, err := cascadia.Parse(anchor.CSSSelector)
 	if err != nil {
 		return err
 	}

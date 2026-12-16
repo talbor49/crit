@@ -1,6 +1,7 @@
 package main
 
 import (
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -27,6 +28,8 @@ func TestInteractiveSkillsRequireExplicitCritWording(t *testing.T) {
 		"integrations/codex/skills/crit/SKILL.md",
 		"integrations/codex/plugin/crit/skills/crit/SKILL.md",
 		"integrations/hermes/skills/crit/SKILL.md",
+		"integrations/omo/skills/crit/SKILL.md",
+		"integrations/omp/skills/crit/SKILL.md",
 	}
 	for _, path := range paths {
 		t.Run(path, func(t *testing.T) {
@@ -77,6 +80,8 @@ func TestCritCLIStaysModelDiscoverableWithoutStartingInteractiveCrit(t *testing.
 		"integrations/pi/skills/crit-cli/SKILL.md",
 		"integrations/qwen/skills/crit-cli/SKILL.md",
 		"integrations/windsurf/skills/crit-cli/SKILL.md",
+		"integrations/omo/skills/crit-cli/SKILL.md",
+		"integrations/omp/skills/crit-cli/SKILL.md",
 	}
 	for _, path := range paths {
 		t.Run(path, func(t *testing.T) {
@@ -150,6 +155,8 @@ func TestCritStorySkillsAreWordingGated(t *testing.T) {
 		"integrations/windsurf/skills/crit-story/SKILL.md",
 		"integrations/opencode/skills/crit-story/SKILL.md",
 		"integrations/gemini/skills/crit-story/SKILL.md",
+		"integrations/omo/skills/crit-story/SKILL.md",
+		"integrations/omp/skills/crit-story/SKILL.md",
 	}
 	for _, path := range paths {
 		t.Run(path, func(t *testing.T) {
@@ -176,6 +183,44 @@ func TestPlanExitHooksRemainEnabled(t *testing.T) {
 	for path, marker := range cases {
 		if content := readIntegrationForPolicyTest(t, path); !strings.Contains(content, marker) {
 			t.Fatalf("%s no longer contains plan-exit marker %q", path, marker)
+		}
+	}
+}
+
+// TestIntegrationAuthorsMatchAgent guards against a skill copied from another
+// integration keeping that agent's --author literal (issue #1201: pi's
+// crit-cli said 'Hermes', github-copilot's said 'Copilot').
+func TestIntegrationAuthorsMatchAgent(t *testing.T) {
+	want := map[string]string{
+		"aider":          "Aider",
+		"ampcode":        "Amp",
+		"claude-code":    "Claude Code",
+		"cline":          "Cline",
+		"codex":          "Codex",
+		"cursor":         "Cursor",
+		"gemini":         "Gemini",
+		"github-copilot": "GitHub Copilot",
+		"grok":           "Grok",
+		"hermes":         "Hermes",
+		"omo":            "OMO",
+		"omp":            "omp",
+		"opencode":       "OpenCode",
+		"pi":             "Pi",
+		"qwen":           "Qwen",
+		"windsurf":       "Windsurf",
+	}
+	authorRe := regexp.MustCompile(`--author '([^']+)'`)
+	for path := range integrationHashes {
+		agent := strings.SplitN(strings.TrimPrefix(path, "integrations/"), "/", 2)[0]
+		for _, m := range authorRe.FindAllStringSubmatch(readIntegrationForPolicyTest(t, path), -1) {
+			expected, ok := want[agent]
+			if !ok {
+				t.Errorf("%s uses --author '%s' but integrations/%s has no expected author in this test", path, m[1], agent)
+				break
+			}
+			if m[1] != expected {
+				t.Errorf("%s uses --author '%s', want '%s'", path, m[1], expected)
+			}
 		}
 	}
 }

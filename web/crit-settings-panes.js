@@ -84,6 +84,29 @@
       html += '</table>';
     });
 
+    // Comment templates with a key, last: their keys change here too, under
+    // the same refusals as in the template's editor.
+    var templates = opts.templates;
+    if (templates) {
+      shortcutsView = { pane: pane, opts: opts };
+      watchTemplates(templates);
+      var keyed = templates.getTemplateItems().filter(function (t) { return t.shortcut; });
+      if (keyed.length) {
+        html += '<div class="shortcuts-group-label">Comment templates</div>';
+        html += '<table class="shortcuts-table">';
+        keyed.forEach(function (t) {
+          var label = templates.templateLabel(t);
+          var action = 'Comment "' + label + '"';
+          html += '<tr><td><button type="button" class="shortcut-binding" data-template-index="' + t.index
+            + '" data-shortcut-action="' + escapeHTML(action)
+            + '" aria-pressed="false" aria-label="Change shortcut for ' + escapeHTML(action) + '">' + bindingHTML(t.shortcut) + '</button></td>'
+            + '<td>' + (t.emoji ? '<span class="shortcut-template-emoji" aria-hidden="true">' + escapeHTML(t.emoji) + '</span>' : '')
+            + 'Comment the selection: ' + escapeHTML(label) + '</td></tr>';
+        });
+        html += '</table>';
+      }
+    }
+
     pane.innerHTML = html;
 
     function rerender() {
@@ -98,11 +121,17 @@
     });
 
     pane.querySelectorAll('.shortcut-binding').forEach(function (button) {
+      var templateIndex = button.dataset.templateIndex === undefined ? -1 : Number(button.dataset.templateIndex);
+      function currentBinding() {
+        if (templateIndex < 0) return shortcuts.getBinding(button.dataset.shortcutId);
+        var item = templates.getTemplateItems()[templateIndex];
+        return item ? item.shortcut : '';
+      }
       function restoreBindingLabel() {
         button.classList.remove('is-capturing');
         button.setAttribute('aria-pressed', 'false');
         button.setAttribute('aria-label', 'Change shortcut for ' + (button.dataset.shortcutAction || 'shortcut'));
-        button.innerHTML = bindingHTML(shortcuts.getBinding(button.dataset.shortcutId));
+        button.innerHTML = bindingHTML(currentBinding());
       }
 
       button.addEventListener('click', function () {
@@ -141,8 +170,20 @@
           if (shared && shared.showToast) shared.showToast(message, { kind: 'error' });
         }
 
+        if (templateIndex >= 0) {
+          var refusal = templates.shortcutConflict(binding, templateIndex);
+          if (refusal) { showError(refusal); return; }
+          templates.updateTemplate(templateIndex, { shortcut: binding });
+          rerender();
+          return;
+        }
         if (isReservedBinding(binding)) {
           showError(binding + ' is reserved by Crit.');
+          return;
+        }
+        var owner = templates && binding ? templates.findByShortcut(binding) : null;
+        if (owner) {
+          showError(binding + ' already comments “' + templates.templateLabel(owner) + '”.');
           return;
         }
         var conflict = shortcuts.findConflict(id, binding);
@@ -213,8 +254,10 @@
     if (mode === 'live') {
       return {
         width: false,         // width pill is file-mode only
+        customCSS: true,      // ~/.crit/custom.css card and on/off switch
         hideResolved: true,
         ignoreWhitespace: false, // code-diff only; enabled per-call in git mode
+        copyPromptOnFinish: true,
         agent: true,
       };
     }
@@ -222,8 +265,10 @@
     return {
       themePreview: true,   // "Preview all themes" link under the theme selects
       width: true,
+      customCSS: true,      // ~/.crit/custom.css card and on/off switch
       hideResolved: true,
       ignoreWhitespace: false, // code-diff only; enabled per-call in git mode
+      copyPromptOnFinish: true,
       agent: true,
     };
   }
@@ -321,6 +366,17 @@
     }
   }
 
+  // Mark the pill button whose `attr` value equals `value` as active (class +
+  // aria-pressed) and move the group's sliding indicator to it.
+  function setPillActive(pane, attr, indicatorId, values, value) {
+    pane.querySelectorAll('[' + attr + ']').forEach(function (b) {
+      var on = b.getAttribute(attr) === value;
+      b.classList.toggle('active', on);
+      b.setAttribute('aria-pressed', String(on));
+    });
+    updatePillIndicator(pane, indicatorId, values, value);
+  }
+
   var THEME_ICONS = {
     system: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="currentColor"><path fill-rule="evenodd" d="M2 4.25A2.25 2.25 0 0 1 4.25 2h7.5A2.25 2.25 0 0 1 14 4.25v5.5A2.25 2.25 0 0 1 11.75 12h-1.312c.1.128.21.248.328.36a.75.75 0 0 1 .234.545v.345a.75.75 0 0 1-.75.75h-4.5a.75.75 0 0 1-.75-.75v-.345a.75.75 0 0 1 .234-.545c.118-.111.228-.232.328-.36H4.25A2.25 2.25 0 0 1 2 9.75v-5.5Zm2.25-.75a.75.75 0 0 0-.75.75v4.5c0 .414.336.75.75.75h7.5a.75.75 0 0 0 .75-.75v-4.5a.75.75 0 0 0-.75-.75h-7.5Z" clip-rule="evenodd"/></svg>',
     light: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="currentColor"><path d="M8 1a.75.75 0 0 1 .75.75v1.5a.75.75 0 0 1-1.5 0v-1.5A.75.75 0 0 1 8 1ZM10.5 8a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0ZM12.95 4.11a.75.75 0 1 0-1.06-1.06l-1.062 1.06a.75.75 0 0 0 1.061 1.062l1.06-1.061ZM15 8a.75.75 0 0 1-.75.75h-1.5a.75.75 0 0 1 0-1.5h1.5A.75.75 0 0 1 15 8ZM11.89 12.95a.75.75 0 0 0 1.06-1.06l-1.06-1.062a.75.75 0 0 0-1.062 1.061l1.061 1.06ZM8 12a.75.75 0 0 1 .75.75v1.5a.75.75 0 0 1-1.5 0v-1.5A.75.75 0 0 1 8 12ZM5.172 11.89a.75.75 0 0 0-1.061-1.062L3.05 11.89a.75.75 0 1 0 1.06 1.06l1.06-1.06ZM4 8a.75.75 0 0 1-.75.75h-1.5a.75.75 0 0 1 0-1.5h1.5A.75.75 0 0 1 4 8ZM4.11 5.172A.75.75 0 0 0 5.173 4.11L4.11 3.05a.75.75 0 1 0-1.06 1.06l1.06 1.06Z"/></svg>',
@@ -400,7 +456,7 @@
     pane.querySelectorAll('.config-card-copy').forEach(function (btn) {
       btn.addEventListener('click', function () {
         var text = btn.dataset.copy;
-        navigator.clipboard.writeText(text).then(function () {
+        window.crit.shared.copyText(text).then(function () {
           var iconOnly = btn.classList.contains('updates-command-copy');
           btn.innerHTML = iconOnly ? commandCopyCheckIcon() : '✓ Copied';
           btn.setAttribute('aria-label', 'Copied');
@@ -411,7 +467,7 @@
             btn.setAttribute('aria-label', iconOnly ? 'Copy command' : 'Copy');
             btn.classList.remove('copied');
           }, 1500);
-        });
+        }).catch(function () { /* nothing copied: keep the Copy label */ });
       });
     });
   }
@@ -551,13 +607,57 @@
     var copyAllBtn = pane.querySelector('[data-copy-all]');
     if (copyAllBtn) {
       copyAllBtn.addEventListener('click', function () {
-        navigator.clipboard.writeText(copyAll.join('\n')).then(function () {
+        window.crit.shared.copyText(copyAll.join('\n')).then(function () {
           copyAllBtn.innerHTML = commandCopyCheckIcon() + '<span>Copied</span>';
           if (hooks.announceCopy) hooks.announceCopy();
           setTimeout(function () { copyAllBtn.innerHTML = commandCopyIcon() + '<span>Copy all commands</span>'; }, 1500);
-        });
+        }).catch(function () { /* nothing copied: keep the Copy label */ });
       });
     }
+  }
+
+  function switchHTML(id, ariaLabel, checked) {
+    return '<label class="comments-panel-switch"><input type="checkbox" id="' + id + '" aria-label="' + escapeHTML(ariaLabel) + '"'
+      + (checked ? ' checked' : '') + '><span class="comments-panel-switch-track"><span class="comments-panel-switch-thumb"></span></span></label>';
+  }
+
+  // "One-click comments beside Comment · 2 in the toolbar" for Hide comment templates.
+  function toolbarTemplatesHint(templates) {
+    var shown = templates.getPinnedTemplates().length;
+    return 'One-click comments beside Comment · ' + shown + ' in the toolbar';
+  }
+
+  // Keeps the count of Settings and the Shortcuts list current while the
+  // Comment templates tab changes templates. Registered once.
+  var templatesWatched = false;
+  var shortcutsView = null; // { pane, opts } of the last Shortcuts render
+  function watchTemplates(templates) {
+    if (templatesWatched || !templates || !templates.onChange) return;
+    templatesWatched = true;
+    templates.onChange(function () {
+      var count = document.getElementById('toolbarTemplatesCount');
+      if (count) count.textContent = toolbarTemplatesHint(templates);
+      if (shortcutsView && shortcutsView.pane.isConnected && !shortcutsView.pane.querySelector('.is-capturing')) {
+        renderShortcutsPane(shortcutsView.pane, shortcutsView.opts);
+      }
+    });
+  }
+
+  // The Comment templates tab: what templates do, then their list.
+  function renderTemplatesPane(pane, templates, options) {
+    if (!pane || !templates) return;
+    watchTemplates(templates);
+    pane.textContent = '';
+    var intro = document.createElement('p');
+    intro.className = 'settings-templates-intro';
+    intro.textContent = 'Insert a template from the comment form, or show it in the selection toolbar to comment a selection in one click. '
+      + 'Drag to reorder: the toolbar and the form follow this order. Their shortcuts also show in the Shortcuts tab.';
+    pane.appendChild(intro);
+    var list = document.createElement('div');
+    list.className = 'settings-templates';
+    list.id = 'settingsTemplates';
+    pane.appendChild(list);
+    templates.renderSettingsList(list, options);
   }
 
   function renderSettingsTab(pane, opts) {
@@ -684,7 +784,7 @@
       ['compact', 'default', 'wide'].forEach(function (w) {
         var active = w === currentWidth ? ' active' : '';
         html += '<button type="button" class="settings-pill-btn' + active +
-          '" data-settings-width="' + w + '">' + w.charAt(0).toUpperCase() + w.slice(1) + '</button>';
+          '" data-settings-width="' + w + '" aria-pressed="' + (w === currentWidth) + '">' + w.charAt(0).toUpperCase() + w.slice(1) + '</button>';
       });
       html += '</div></div>';
     }
@@ -694,10 +794,16 @@
       var hideResolved = !!hooks.getHideResolved();
       html += '<div class="settings-display-row">';
       html += '<span class="settings-display-label">Hide resolved comments</span>';
-      html += '<label class="comments-panel-switch">';
-      html += '<input type="checkbox" id="hideResolvedToggle" aria-label="Hide resolved comments"' + (hideResolved ? ' checked' : '') + '>';
-      html += '<span class="comments-panel-switch-track"><span class="comments-panel-switch-thumb"></span></span>';
-      html += '</label>';
+      html += switchHTML('hideResolvedToggle', 'Hide resolved comments', hideResolved);
+      html += '</div>';
+    }
+
+    // Custom CSS row: only when ~/.crit/custom.css exists
+    if (show.customCSS && cfg.custom_css_exists) {
+      var useCustomCSS = getSetting('customCSS', true) !== false;
+      html += '<div class="settings-display-row">';
+      html += '<span class="settings-display-label">Use custom CSS</span>';
+      html += switchHTML('customCSSToggle', 'Use custom CSS', useCustomCSS);
       html += '</div>';
     }
 
@@ -706,17 +812,79 @@
       var ignoreWhitespace = !!hooks.getIgnoreWhitespace();
       html += '<div class="settings-display-row">';
       html += '<span class="settings-display-label">Ignore whitespace</span>';
-      html += '<label class="comments-panel-switch">';
-      html += '<input type="checkbox" id="ignoreWhitespaceToggle" aria-label="Ignore whitespace changes in diffs"' + (ignoreWhitespace ? ' checked' : '') + '>';
-      html += '<span class="comments-panel-switch-track"><span class="comments-panel-switch-thumb"></span></span>';
-      html += '</label>';
+      html += switchHTML('ignoreWhitespaceToggle', 'Ignore whitespace changes in diffs', ignoreWhitespace);
+      html += '</div>';
+    }
+
+    // Copy prompt on finish row (off by default; the waiting crit process
+    // already gets the prompt)
+    if (show.copyPromptOnFinish) {
+      html += '<div class="settings-display-row">';
+      html += '<span class="settings-display-label">Copy prompt on finish'
+        + '<span class="settings-display-hint">Copy the prompt when you finish a review. The dialog\'s Copy button works either way.</span></span>';
+      html += switchHTML('copyPromptOnFinishToggle', 'Copy the prompt to the clipboard when you finish a review', getSetting('copyPromptOnFinish', false) === true);
       html += '</div>';
     }
 
     html += '</div>'; // close settings-display-group
 
+    // ---------- Selection toolbar ----------
+    // On or off; where it shows, what Comment shows, the keys and the comment
+    // templates it carries fold under Advanced.
+    if (hooks.selectionToolbar) {
+      var toolbarOn = getSetting('selectionToolbarEnabled', true) !== false;
+      var toolbarPlacement = getSetting('selectionToolbar', hooks.selectionToolbar.DEFAULT_PLACEMENT);
+      var toolbarStyle = getSetting('selectionToolbarButtonStyle', 'both');
+      var toolbarShortcuts = getSetting('selectionToolbarShortcuts', true) !== false;
+      var toolbarTemplates = getSetting('selectionToolbarTemplates', true) !== false;
+      html += '<div class="settings-section-label">Selection toolbar</div>';
+      html += '<div class="settings-display-group">';
+      html += '<div class="settings-display-row">';
+      html += '<span class="settings-display-label">Enable selection toolbar'
+        + '<span class="settings-display-hint">A Comment button beside selected text. <kbd>c</kbd> works either way.</span></span>';
+      html += switchHTML('toolbarEnabledToggle', 'Enable the selection toolbar', toolbarOn);
+      html += '</div>';
+      html += '<details class="settings-advanced" id="toolbarAdvanced"' + (toolbarOn ? '' : ' hidden') + '>';
+      html += '<summary class="settings-advanced-summary">Advanced</summary>';
+      html += '<div class="settings-advanced-body">';
+      html += '<div class="settings-display-row">';
+      html += '<label class="settings-display-label" for="selectionToolbarSelect">Toolbar position</label>';
+      html += '<select class="settings-select" id="selectionToolbarSelect">';
+      hooks.selectionToolbar.PLACEMENT_OPTIONS.forEach(function (o) {
+        html += '<option value="' + o.id + '"' + (o.id === toolbarPlacement ? ' selected' : '') + '>' + o.name + '</option>';
+      });
+      html += '</select></div>';
+      html += '<div class="settings-display-row">';
+      html += '<span class="settings-display-label">Button style</span>';
+      html += '<div class="settings-pill settings-pill--toolbar-style" id="toolbarStylePill" role="group" aria-label="Comment button style">';
+      html += '<div class="settings-pill-indicator" id="toolbarStyleIndicator"></div>';
+      hooks.selectionToolbar.BUTTON_STYLES.forEach(function (o) {
+        html += '<button type="button" class="settings-pill-btn' + (o.id === toolbarStyle ? ' active' : '')
+          + '" data-toolbar-style="' + o.id + '" aria-pressed="' + (o.id === toolbarStyle) + '">' + esc(o.name) + '</button>';
+      });
+      html += '</div></div>';
+      html += '<div class="settings-display-row">';
+      // Hide switches, off by default like "Hide resolved comments": the
+      // stored settings keep saying what shows.
+      html += '<span class="settings-display-label">Hide Comment shortcut'
+        + '<span class="settings-display-hint">No <kbd>c</kbd> badge on the Comment button. Each comment template sets its own.</span></span>';
+      html += switchHTML('toolbarShortcutsToggle', 'Hide the Comment shortcut in the selection toolbar', !toolbarShortcuts);
+      html += '</div>';
+      if (hooks.commentTemplates) {
+        html += '<div class="settings-display-row">';
+        html += '<span class="settings-display-label">Hide comment templates'
+          + '<span class="settings-display-hint" id="toolbarTemplatesCount">' + esc(toolbarTemplatesHint(hooks.commentTemplates)) + '</span></span>';
+        html += '<span class="settings-display-controls">';
+        html += '<button type="button" class="btn btn-sm" id="manageTemplatesBtn">Manage comment templates</button>';
+        html += switchHTML('toolbarTemplatesToggle', 'Hide comment templates in the selection toolbar', !toolbarTemplates);
+        html += '</span></div>';
+      }
+      html += '</div></details>';
+      html += '</div>';
+    }
+
     // ---------- Configuration ----------
-    var anyConfigCard = show.agent;
+    var anyConfigCard = show.agent || (show.customCSS && !!cfg.custom_css_path);
     if (anyConfigCard) {
       html += '<div class="settings-section-label">Configuration</div>';
       html += '<div class="config-cards">';
@@ -735,10 +903,32 @@
           html += '<span class="config-card-icon" style="color:var(--crit-yellow)">&#9675;</span>';
           html += '<span class="config-card-title">Agent Command</span>';
           html += '</div>';
-          html += '<div class="config-card-body">Edit <code>~/.crit.config.json</code> and set <code>agent_cmd</code> to send comments directly to your AI agent. <a href="https://github.com/tomasz-tomczyk/crit#send-to-agent-experimental" target="_blank" rel="noopener" style="color:var(--crit-brand)">Learn more</a></div>';
+          html += '<div class="config-card-body">Edit <code>' + esc(cfg.global_config_path || '~/.crit.config.json') + '</code> and set <code>agent_cmd</code> to send comments directly to your AI agent. <a href="https://github.com/tomasz-tomczyk/crit#send-to-agent-experimental" target="_blank" rel="noopener" style="color:var(--crit-brand)">Learn more</a></div>';
           html += '<div class="config-card-snippet">{"agent_cmd": "claude -p"}\n// Also: "opencode run", "aider --message"</div>';
           html += '</div>';
         }
+      }
+
+      // Custom CSS card: whether ~/.crit/custom.css exists, and where it goes
+      if (show.customCSS && cfg.custom_css_path) {
+        if (cfg.custom_css_exists) {
+          html += '<div class="config-card config-card--green"><div class="config-card-header">';
+          html += '<span class="config-card-icon" style="color:var(--crit-green)">&#10003;</span>';
+          html += '<span class="config-card-title">Custom CSS</span>';
+          html += '<span class="config-card-value">Found</span>';
+          html += '</div>';
+          html += '<div class="config-card-body">Edit the file and reload this page to see changes.</div>';
+        } else {
+          html += '<div class="config-card config-card--gray config-card--unconfigured"><div class="config-card-header">';
+          html += '<span class="config-card-icon" style="color:var(--crit-editor-fg-muted)">&mdash;</span>';
+          html += '<span class="config-card-title">Custom CSS</span>';
+          html += '<span class="config-card-value">None</span>';
+          html += '</div>';
+          html += '<div class="config-card-body">Create this file to restyle Crit with your own CSS. <a href="https://github.com/tomasz-tomczyk/crit#custom-styles" target="_blank" rel="noopener" style="color:var(--crit-brand)">Learn more</a></div>';
+        }
+        html += '<div class="config-card-cmd"><span>' + esc(cfg.custom_css_path) + '</span>' +
+          '<button class="config-card-copy" data-copy="' + esc(cfg.custom_css_path) + '">Copy</button></div>';
+        html += '</div>';
       }
 
       html += '</div>'; // close config-cards
@@ -752,12 +942,7 @@
         var t = btn.dataset.settingsTheme;
         if (hooks.applyTheme) hooks.applyTheme(t);
         else { setSetting('theme', t); var s = window.crit && window.crit.shared; if (s && s.applyThemeFromCookie) s.applyThemeFromCookie(); }
-        pane.querySelectorAll('[data-settings-theme]').forEach(function (b) {
-          var on = b.dataset.settingsTheme === t;
-          b.classList.toggle('active', on);
-          b.setAttribute('aria-pressed', String(on));
-        });
-        updatePillIndicator(pane, 'settingsThemeIndicator', ['system', 'light', 'dark'], t);
+        setPillActive(pane, 'data-settings-theme', 'settingsThemeIndicator', ['system', 'light', 'dark'], t);
       });
     });
     updatePillIndicator(pane, 'settingsThemeIndicator', ['system', 'light', 'dark'], currentTheme);
@@ -791,10 +976,7 @@
         btn.addEventListener('click', function () {
           var w = btn.dataset.settingsWidth;
           if (hooks.applyWidth) hooks.applyWidth(w);
-          pane.querySelectorAll('[data-settings-width]').forEach(function (b) {
-            b.classList.toggle('active', b.dataset.settingsWidth === w);
-          });
-          updatePillIndicator(pane, 'settingsWidthIndicator', ['compact', 'default', 'wide'], w);
+          setPillActive(pane, 'data-settings-width', 'settingsWidthIndicator', ['compact', 'default', 'wide'], w);
         });
       });
       updatePillIndicator(pane, 'settingsWidthIndicator', ['compact', 'default', 'wide'], currentWidth);
@@ -820,6 +1002,22 @@
       }
     }
 
+    var cssToggle = pane.querySelector('#customCSSToggle');
+    if (cssToggle) {
+      cssToggle.addEventListener('change', function () {
+        setSetting('customCSS', cssToggle.checked);
+        var palette = window.crit && window.crit.themePalette;
+        if (palette && palette.applyCustomCSSSetting) palette.applyCustomCSSSetting();
+      });
+    }
+
+    var copyPromptToggle = pane.querySelector('#copyPromptOnFinishToggle');
+    if (copyPromptToggle) {
+      copyPromptToggle.addEventListener('change', function () {
+        setSetting('copyPromptOnFinish', copyPromptToggle.checked);
+      });
+    }
+
     pane.querySelectorAll('[data-renderer-setting]').forEach(function(select) {
       select.addEventListener('change', function() {
         select.disabled = true;
@@ -830,6 +1028,50 @@
         }).finally(function() { select.disabled = false; });
       });
     });
+
+    // Read by the selection toolbar each time it shows: no reload needed.
+    var enabledToggle = pane.querySelector('#toolbarEnabledToggle');
+    if (enabledToggle) {
+      enabledToggle.addEventListener('change', function () {
+        setSetting('selectionToolbarEnabled', enabledToggle.checked);
+        var advanced = pane.querySelector('#toolbarAdvanced');
+        if (advanced) advanced.hidden = !enabledToggle.checked;
+      });
+    }
+    var toolbarSelect = pane.querySelector('#selectionToolbarSelect');
+    if (toolbarSelect) {
+      toolbarSelect.addEventListener('change', function () {
+        setSetting('selectionToolbar', toolbarSelect.value);
+      });
+    }
+    if (hooks.selectionToolbar) {
+      var styleIds = hooks.selectionToolbar.BUTTON_STYLES.map(function (o) { return o.id; });
+      pane.querySelectorAll('[data-toolbar-style]').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          var style = btn.dataset.toolbarStyle;
+          setSetting('selectionToolbarButtonStyle', style);
+          setPillActive(pane, 'data-toolbar-style', 'toolbarStyleIndicator', styleIds, style);
+        });
+      });
+      updatePillIndicator(pane, 'toolbarStyleIndicator', styleIds, getSetting('selectionToolbarButtonStyle', 'both'));
+    }
+    var shortcutsToggle = pane.querySelector('#toolbarShortcutsToggle');
+    if (shortcutsToggle) {
+      shortcutsToggle.addEventListener('change', function () {
+        setSetting('selectionToolbarShortcuts', !shortcutsToggle.checked);
+      });
+    }
+    var templatesToggle = pane.querySelector('#toolbarTemplatesToggle');
+    if (templatesToggle) {
+      templatesToggle.addEventListener('change', function () {
+        setSetting('selectionToolbarTemplates', !templatesToggle.checked);
+      });
+    }
+    var manageBtn = pane.querySelector('#manageTemplatesBtn');
+    if (manageBtn && hooks.openCommentTemplates) {
+      manageBtn.addEventListener('click', function () { hooks.openCommentTemplates(); });
+    }
+    if (hooks.commentTemplates) watchTemplates(hooks.commentTemplates);
     wireConfigCardActions(pane, hooks);
   }
 
@@ -839,6 +1081,7 @@
     renderAboutPane: renderAboutPane,
     renderUpdatesPane: renderUpdatesPane,
     renderSettingsTab: renderSettingsTab,
+    renderTemplatesPane: renderTemplatesPane,
     fontFamilyStack: fontFamilyStack,
   };
 })();

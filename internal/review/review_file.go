@@ -33,7 +33,7 @@ var errReviewFileAmbiguousForBranch = errors.New("multiple review files match br
 //  2. Check daemon registry for running sessions matching this cwd
 //  3. If one daemon matches, use its ReviewPath
 //  4. If multiple daemons match, use the one matching current branch
-//  5. If no daemon found, compute the centralized path: ~/.crit/reviews/<key>
+//  5. If no daemon found, compute the centralized path: <state folder>/reviews/<key>
 func ResolveReviewPath(outputDir string) (string, error) {
 	return ResolveReviewPathWithArgs(outputDir, nil)
 }
@@ -136,7 +136,7 @@ func ResolveReviewPathWithArgs(outputDir string, fileArgs []string) (string, err
 }
 
 // identityUnderDataRoot maps --output / config output (a crit data root) to
-// {dataRoot}/reviews/<key>, matching default ~/.crit/reviews/<key> layout.
+// {dataRoot}/reviews/<key>, matching the default <state folder>/reviews/<key> layout.
 //
 // When a daemon is alive for this cwd, its session key wins — file/live/PR/range
 // reviews key differently from plain git mode, and re-deriving from local
@@ -310,15 +310,6 @@ func SaveSnapshotsFile(snapshotsPath string, sf SnapshotsFile) error {
 	return config.AtomicWriteFile(snapshotsPath, append(data, '\n'), 0o644)
 }
 
-// writeCritJSON resolves the review path and writes a CritJSON via saveCritJSON.
-func writeCritJSON(cj CritJSON, outputDir string) error {
-	path, err := ResolveReviewPath(outputDir)
-	if err != nil {
-		return err
-	}
-	return SaveCritJSON(path, cj)
-}
-
 // LoadCritJSON reads the review file from disk (folder layout
 // <identity>/review.json), or returns a fresh CritJSON if it doesn't exist.
 // Triggers v3->v4 migration on read for any pre-existing flat-file review.
@@ -335,19 +326,23 @@ func LoadCritJSON(critPath string) (CritJSON, error) {
 		if err := json.Unmarshal(data, &cj); err != nil {
 			return cj, fmt.Errorf("invalid existing review file: %w", err)
 		}
+		// A daemon with no files yet (a fresh `crit --mr N --remote`) saves
+		// "files": null. Writers assign into Files, so never hand back nil.
+		if cj.Files == nil {
+			cj.Files = make(map[string]session.CritJSONFile)
+		}
 	} else if os.IsNotExist(err) {
 		branch := vcs.CurrentBranch()
-		cfg := config.LoadConfig(filepath.Dir(critPath))
-		base := cfg.BaseBranch
-		if base == "" {
-			base = vcs.DefaultBaseRef()
-		}
-		baseRef, _ := vcs.MergeBase(base)
 		// Record the directory so `crit resume` can restart this review's
 		// daemon here. Headless `crit comment` often creates the review file
 		// before any daemon runs, and this is the same cwd the review's
 		// identity was derived from.
 		cwd, _ := daemon.ResolvedCWD()
+		base := config.LoadProjectConfig(cwd).BaseBranch
+		if base == "" {
+			base = vcs.DefaultBaseRef()
+		}
+		baseRef, _ := vcs.MergeBase(base)
 		cj = CritJSON{
 			Branch:      branch,
 			BaseRef:     baseRef,
@@ -387,22 +382,29 @@ func clearCritJSON(outputDir string) error {
 // clearReviewFolder removes the entire review folder (review.json,
 // snapshots.json, attachments). Idempotent: a missing folder is fine.
 func clearReviewFolder(identity string) error {
-	if err := os.RemoveAll(identity); err != nil && !os.IsNotExist(err) {
+	return session.ClearReviewFolder(identity)
+}
+
+// walkReviewIdentities iterates over every review identity in the reviews
+// folder of every state root (daemon.AllReviewsDirs) — folder-form (v4) and
+// MIGRATION-REMOVAL flat-file (v3) — and invokes visit with the identity path
+// and the bytes of its review.json. A non-nil error from visit aborts the
+// walk and is returned.
+func walkReviewIdentities(visit func(identity string, data []byte) error) error {
+	dirs, err := daemon.AllReviewsDirs()
+	if err != nil {
 		return err
+	}
+	for _, dir := range dirs {
+		if err := walkReviewsDir(dir, visit); err != nil {
+			return err
+		}
 	}
 	return nil
 }
 
-// walkReviewIdentities iterates over every review identity in
-// ~/.crit/reviews/ — folder-form (v4) and MIGRATION-REMOVAL flat-file (v3) —
-// and invokes visit with the identity path and the bytes of its review.json.
-// Stopping the walk: visit returns a sentinel via the bool/error pair; a
-// non-nil error from visit aborts the walk and is returned.
-func walkReviewIdentities(visit func(identity string, data []byte) error) error {
-	dir, err := daemon.ReviewsDir()
-	if err != nil {
-		return err
-	}
+// walkReviewsDir is walkReviewIdentities for one reviews folder.
+func walkReviewsDir(dir string, visit func(identity string, data []byte) error) error {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -442,8 +444,8 @@ func walkReviewIdentities(visit func(identity string, data []byte) error) error 
 	return nil
 }
 
-// findReviewFileByCommentID scans all review identities in ~/.crit/reviews/
-// for the given comment ID, skipping excludePath. Returns the identity path
+// findReviewFileByCommentID scans all review identities in every state
+// root's reviews folder for the given comment ID, skipping excludePath. Returns the identity path
 // (folder for v4, flat .json for unmigrated v3) if found in exactly one
 // place, or an error if missing or ambiguous.
 func findReviewFileByCommentID(commentID string, excludePath string) (string, error) {
@@ -481,7 +483,7 @@ func findReviewFileByCommentID(commentID string, excludePath string) (string, er
 	return matchPath, nil
 }
 
-// findReviewFileByBranch scans all review files in ~/.crit/reviews/ for one
+// findReviewFileByBranch scans all review files in every state root for one
 // whose top-level "branch" field equals branch, skipping excludePath. Returns
 // the path if exactly one match is found. Used by `crit pull`/`crit push` to
 // route explicit-PR operations to the review file that owns the PR's branch

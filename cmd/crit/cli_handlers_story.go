@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -17,6 +18,7 @@ import (
 	"github.com/tomasz-tomczyk/crit/internal/clicmd"
 	"github.com/tomasz-tomczyk/crit/internal/config"
 	"github.com/tomasz-tomczyk/crit/internal/daemon"
+	"github.com/tomasz-tomczyk/crit/internal/forge"
 	"github.com/tomasz-tomczyk/crit/internal/github"
 	"github.com/tomasz-tomczyk/crit/internal/prompt"
 	"github.com/tomasz-tomczyk/crit/internal/review"
@@ -108,11 +110,11 @@ Diff scope options:
       --mr <iid|url>         Generate for a GitLab merge request
       --range <base>..<head> Generate for a commit range
       --base-branch <branch> Override auto-detected base branch
-      --output, -o <dir>     Crit data root for reviews (default: ~/.crit)
+      --output, -o <dir>     Crit data root for reviews (default: crit state dir)
       --scope <mode>         PR diff scope: layer or full-stack
       --vcs <name>           VCS backend: git, sl, or jj
 
-Default generation uses global agent_cmd from ~/.crit.config.json. The agent
+Default generation uses agent_cmd from the global crit config. The agent
 must be able to read the generated prep file and print raw story JSON.`)
 }
 
@@ -181,6 +183,10 @@ func runStoryE(args []string) error {
 		return nil
 	}
 
+	args, err := forge.ResolveBareChangeFlags(args)
+	if err != nil {
+		return err
+	}
 	f, err := parseStoryFlags(args)
 	if err != nil {
 		return err
@@ -198,7 +204,7 @@ func runStoryE(args []string) error {
 
 	// --clear: drop the story and save. No-op if none present.
 	if f.clear {
-		return clearStory(f, critPath, cj)
+		return clearStory(f, critPath)
 	}
 
 	// --prep: write the prep text + snapshot scope, print path, exit 0.
@@ -224,7 +230,7 @@ func runStoryE(args []string) error {
 	}
 }
 
-func clearStory(f storyFlags, critPath string, cj review.CritJSON) error {
+func clearStory(f storyFlags, critPath string) error {
 	key, _, keyErr := storyReviewSessionKey(f)
 	if keyErr == nil {
 		if entry, alive := storyDaemonAlive(key); alive {
@@ -236,8 +242,7 @@ func clearStory(f storyFlags, critPath string, cj review.CritJSON) error {
 			}
 		}
 	}
-	cj.Story = nil
-	if err := review.SaveCritJSON(critPath, cj); err != nil {
+	if err := setStory(critPath, nil); err != nil {
 		return clicmd.ExitError{Code: 1, Err: err}
 	}
 	fmt.Fprintln(os.Stderr, "Cleared story from review.")
@@ -321,6 +326,10 @@ func buildStoryScope(scopeArgs []string) (session.StoryScope, error) {
 	if err != nil {
 		return session.StoryScope{}, clicmd.ExitError{Code: 1, Err: err}
 	}
+	// The session only feeds the snapshot below; setting its focus must not
+	// write active_diff_scope or a review.lock anywhere (#1263). CreateSession
+	// does no review I/O here because dsc.ReviewPath is empty.
+	sess.Ephemeral = true
 	server.ApplySessionOverrides(sess, dsc)
 	scope := sess.StoryScope(dsc.IgnorePatterns)
 	fillStoryPRContext(&scope)
@@ -520,7 +529,7 @@ func runStoryIngestFile(f storyFlags, critPath string, cj review.CritJSON) error
 		return clicmd.ExitError{Code: 1, Err: ingestErr}
 	}
 
-	return saveStory(f, critPath, cj, &st)
+	return saveStory(f, critPath, &st)
 }
 
 // runStorySkipLLM writes a stub story with all hunks in a single support entry
@@ -558,7 +567,7 @@ func runStorySkipLLM(f storyFlags, critPath string, cj review.CritJSON) error {
 		},
 	}
 	printCoverage(st.Coverage)
-	return saveStory(f, critPath, cj, &st)
+	return saveStory(f, critPath, &st)
 }
 
 // runStoryLLM is the default path: exec agent_cmd with a prompt-by-reference
@@ -572,9 +581,9 @@ func runStoryLLM(f storyFlags, critPath string, cj review.CritJSON) error {
 		return resumeStory(f)
 	}
 
-	agentCmd := config.LoadConfig(mustCWD()).AgentCmd
+	agentCmd := config.LoadProjectConfig(mustCWD()).AgentCmd
 	if strings.TrimSpace(agentCmd) == "" {
-		return clicmd.ExitError{Code: 1, Err: errors.New("no agent_cmd configured; set agent_cmd in ~/.crit.config.json, or use --story-file/--skip-llm/--guide")}
+		return clicmd.ExitError{Code: 1, Err: fmt.Errorf("no agent_cmd configured; set agent_cmd in %s, or use --story-file/--skip-llm/--guide", config.GlobalConfigPath())}
 	}
 
 	fmt.Fprintln(os.Stderr, "Generating story. This can take a minute, please wait...")
@@ -623,7 +632,7 @@ func runStoryLLM(f storyFlags, critPath string, cj review.CritJSON) error {
 		return clicmd.ExitError{Code: 1, Err: ingestErr}
 	}
 
-	return saveStory(f, critPath, cj, st)
+	return saveStory(f, critPath, st)
 }
 
 // generateStory execs agent_cmd with the story prompt, extracts+parses the JSON
@@ -764,14 +773,27 @@ func resolveStorySessionKey(scopeArgs []string) string {
 // then runs the post-ingest flow (§4.1): notify a running daemon so the open
 // review re-renders, or spawn the daemon detached and open the browser. It
 // never blocks — the post-ingest step is best-effort and returns exit 0.
-func saveStory(f storyFlags, critPath string, cj review.CritJSON, st *session.Story) error {
-	cj.Story = st
-	if err := review.SaveCritJSON(critPath, cj); err != nil {
+func saveStory(f storyFlags, critPath string, st *session.Story) error {
+	if err := setStory(critPath, st); err != nil {
 		return clicmd.ExitError{Code: 1, Err: err}
 	}
 	fmt.Fprintln(os.Stderr, "Story saved.")
 	postIngest(f, st)
 	return nil
+}
+
+// setStory writes st as the review's story (nil clears it). It reloads the
+// review file under the review lock, so comments saved since the story
+// command first read the file are kept.
+func setStory(critPath string, st *session.Story) error {
+	return session.WithReviewWriteLock(critPath, func() error {
+		cj, err := review.LoadCritJSON(critPath)
+		if err != nil {
+			return err
+		}
+		cj.Story = st
+		return review.SaveCritJSON(critPath, cj)
+	})
 }
 
 // storyURLFragment is appended to the review URL so the browser lands directly
@@ -799,11 +821,12 @@ func storyReviewSessionKey(f storyFlags) (key, cwd string, err error) {
 
 // postIngest connects the freshly-saved story to a review surface (§4.1). If a
 // daemon for this session key is already running, it POSTs the story so the
-// open page live-updates via the story-updated SSE event. Otherwise it spawns
-// the daemon detached (same path as first-run `crit`) and opens the browser at
-// the story view, respecting --no-open / config. Any failure is logged, not
-// fatal: the story is already on disk, so the next `crit story`/`crit` picks it
-// up.
+// open page live-updates via the story-updated SSE event, then opens #story
+// when nothing is already connected (same check as resume and spawn). Otherwise
+// it spawns the daemon detached (same path as first-run `crit`) and opens the
+// browser at the story view, respecting --no-open / config. Any failure is
+// logged, not fatal: the story is already on disk, so the next `crit story`/`crit`
+// picks it up.
 func postIngest(f storyFlags, st *session.Story) {
 	key, cwd, err := storyReviewSessionKey(f)
 	if err != nil {
@@ -817,6 +840,9 @@ func postIngest(f storyFlags, st *session.Story) {
 			return
 		}
 		fmt.Fprintf(os.Stderr, "Updated the open review at %s\n", entry.BaseURL())
+		if !storyNoOpen(f, cwd) && !storyDaemonHasBrowser(entry) {
+			openBrowser(entry.BaseURL()+storyURLFragment, config.LoadProjectConfig(cwd).OpenCmd)
+		}
 		return
 	}
 
@@ -842,7 +868,7 @@ func resumeStory(f storyFlags) error {
 		// Daemon already serving this scope: it loaded the story from disk on
 		// start (or already has it), so just surface the story view in a tab.
 		if !storyNoOpen(f, cwd) && !storyDaemonHasBrowser(entry) {
-			openBrowser(entry.BaseURL()+storyURLFragment, config.LoadConfig(cwd).OpenCmd)
+			openBrowser(entry.BaseURL()+storyURLFragment, config.LoadProjectConfig(cwd).OpenCmd)
 		}
 		fmt.Fprintf(os.Stderr, "Resumed the review at %s\n", entry.BaseURL())
 		return nil
@@ -863,7 +889,7 @@ func spawnStoryDaemonAndOpen(f storyFlags, key, cwd string) {
 	}
 	fmt.Fprintf(os.Stderr, "Started crit daemon at %s (session %s, PID %d)\n", entry.BaseURL(), key, entry.PID)
 	if !storyNoOpen(f, cwd) && !storyDaemonHasBrowser(entry) {
-		openBrowser(entry.BaseURL()+storyURLFragment, config.LoadConfig(cwd).OpenCmd)
+		openBrowser(entry.BaseURL()+storyURLFragment, config.LoadProjectConfig(cwd).OpenCmd)
 	}
 }
 
@@ -916,6 +942,9 @@ func deleteStoryFromDaemon(entry daemon.SessionEntry) error {
 	return nil
 }
 
+// daemonReadyPollInterval is the delay between readiness polls; tests shorten it.
+var daemonReadyPollInterval = 200 * time.Millisecond
+
 // waitDaemonReady polls GET base+"/api/session" until it stops returning 503
 // (session init done) or a bounded deadline elapses. Mirrors the canonical
 // readiness loop in daemon.RunReviewClient. base is a ConnURL (scheme+host+port).
@@ -937,17 +966,17 @@ func waitDaemonReady(base string) error {
 		if time.Now().After(deadline) {
 			return errors.New("daemon did not become ready within 30s")
 		}
-		time.Sleep(200 * time.Millisecond)
+		time.Sleep(daemonReadyPollInterval)
 	}
 }
 
-// storyDaemonArgs strips story-only flags from the scope args so the spawned
-// daemon runs a plain review over the same diff scope. The scope args are
-// already free of story-only flags (parseStoryFlags separates them), so this
-// is currently a passthrough — kept as a seam in case the daemon needs a
-// dedicated story flag later.
+// storyDaemonArgs builds the spawned daemon's args: the scope args (already
+// free of story-only flags, which parseStoryFlags separates) plus --no-open.
+// The story CLI owns the browser open — it opens the #story view and honours
+// --no-open / config — so the daemon must never open its own tab at the
+// review root.
 func storyDaemonArgs(scopeArgs []string) []string {
-	return scopeArgs
+	return append(slices.Clone(scopeArgs), "--no-open")
 }
 
 // storyNoOpen reports whether the browser must NOT be opened: the CLI/config
@@ -956,7 +985,7 @@ func storyNoOpen(f storyFlags, cwd string) bool {
 	if f.noOpen {
 		return true
 	}
-	return config.LoadConfig(cwd).NoOpen
+	return config.LoadProjectConfig(cwd).NoOpen
 }
 
 func printCoverage(c *session.StoryCoverage) {

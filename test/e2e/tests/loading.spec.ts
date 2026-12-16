@@ -1,40 +1,43 @@
 import { test, expect } from '@playwright/test';
-import { loadPage } from './helpers';
+import { clearAllComments, loadPage, switchToDocumentView } from './helpers';
 
+// One load covers the git-mode page chrome. File tree status icons and stats
+// are covered by file-tree.spec.ts. /api/qr is covered by Go tests
+// (internal/server/server_test.go TestHandleQR_Success, TestHandleQR_MissingURL).
 test.describe('Page Loading', () => {
-  test('page loads without errors, loading disappears, file sections appear', async ({ page }) => {
+  test.beforeEach(async ({ request }) => {
+    await clearAllComments(request);
+  });
+
+  test('git-mode page loads with branch context, diff toggle, no PR or Share button, and no mermaid', async ({ page }) => {
+    // Pluggable renderers (issue #989) load their libraries on first use: a
+    // review without diagrams keeps today's page weight.
+    const requested: string[] = [];
+    page.on('request', req => requested.push(req.url()));
     await loadPage(page);
+
+    // Loading disappears, file sections appear.
     await expect(page.locator('.pierre-file-header').first()).toBeVisible();
     await expect(page.locator('diffs-container [data-line]').first()).toBeVisible();
-  });
 
-  test('branch name "feat/add-auth" is shown in header', async ({ page }) => {
-    await loadPage(page);
+    // Repo and branch name in the header and the document title (#1251).
+    // The fixture repo is a temp directory, so take its name from the API.
+    const session = await (await page.request.get('/api/session')).json();
+    const repoName: string = session.repo_name;
+    expect(repoName).toBeTruthy();
+    await expect(page.locator('#branchContext')).toBeVisible();
+    await expect(page.locator('#repoName')).toHaveText(repoName);
+    await expect(page.locator('#branchName')).toHaveText('feat/add-auth');
+    await expect(page).toHaveTitle(`${repoName} · feat/add-auth — Crit`);
 
-    const branchContext = page.locator('#branchContext');
-    await expect(branchContext).toBeVisible();
-
-    const branchName = page.locator('#branchName');
-    await expect(branchName).toHaveText('feat/add-auth');
-  });
-
-  test('document title contains "Crit — feat/add-auth"', async ({ page }) => {
-    await loadPage(page);
-
-    await expect(page).toHaveTitle(/Crit — feat\/add-auth/);
-  });
-
-  test('diff mode toggle is visible in git mode', async ({ page }) => {
-    await loadPage(page);
-
-    const diffToggle = page.locator('#diffModeToggle');
-    await expect(diffToggle).toBeVisible();
-  });
-
-  test('does not show PR toggle when no PR exists', async ({ page, request }) => {
-    await loadPage(page);
+    await expect(page.locator('#diffModeToggle')).toBeVisible();
+    // No PR exists.
     await expect(page.locator('.pr-toggle-btn')).not.toBeVisible();
+
+    const doc = await switchToDocumentView(page);
+    await expect(doc.locator('.line-block').first()).toBeVisible();
+    await expect(page.locator('.crit-render')).toHaveCount(0);
+    expect(requested.some(u => u.endsWith('/app.js'))).toBe(true);
+    expect(requested.filter(u => u.includes('mermaid.min.js'))).toEqual([]);
   });
 });
-
-// File tree status icons and stats are covered by file-tree.spec.ts

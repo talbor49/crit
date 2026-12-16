@@ -3,37 +3,46 @@ package config
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
 
+	"github.com/tomasz-tomczyk/crit/internal/userdirs"
 	"github.com/tomasz-tomczyk/crit/internal/vcs"
 )
 
 // Config holds all configuration values from config files.
 type Config struct {
-	Port               int      `json:"port,omitempty"`
-	Host               string   `json:"host,omitempty"`       // listen host (default 127.0.0.1)
-	PublicURL          string   `json:"public_url,omitempty"` // advertised base URL (global-only; e.g. tailscale serve)
-	NoOpen             bool     `json:"no_open,omitempty"`
-	OpenCmd            string   `json:"open_cmd,omitempty"`
-	Quiet              bool     `json:"quiet,omitempty"`
-	Output             string   `json:"output,omitempty"`
-	Author             string   `json:"author,omitempty"`
-	BaseBranch         string   `json:"base_branch,omitempty"`
-	IgnorePatterns     []string `json:"ignore_patterns,omitempty"`
-	AutoViewedPatterns []string `json:"auto_viewed_patterns,omitempty"`
+	Port               PortRange `json:"port,omitzero"`
+	Host               string    `json:"host,omitempty"`       // listen host (default 127.0.0.1)
+	PublicURL          string    `json:"public_url,omitempty"` // advertised base URL (global-only; e.g. tailscale serve)
+	NoOpen             bool      `json:"no_open,omitempty"`
+	OpenCmd            string    `json:"open_cmd,omitempty"`
+	Quiet              bool      `json:"quiet,omitempty"`
+	Output             string    `json:"output,omitempty"`
+	Author             string    `json:"author,omitempty"`
+	BaseBranch         string    `json:"base_branch,omitempty"`
+	IgnorePatterns     []string  `json:"ignore_patterns,omitempty"`
+	AutoViewedPatterns []string  `json:"auto_viewed_patterns,omitempty"`
 	// DefaultMarkdownView selects the initial view for files that support
 	// document view (markdown with the Document/Diff toggle) in git mode.
 	// Allowed values: "diff" | "document". Empty (unset) keeps today's
 	// behavior: diff in git mode, document in file mode. Project overrides
 	// global (scalar, not unioned). No CLI flag.
 	DefaultMarkdownView string `json:"default_markdown_view,omitempty"`
-	NoIntegrationCheck  bool   `json:"no_integration_check,omitempty"`
-	NoUpdateCheck       bool   `json:"no_update_check,omitempty"`
-	AgentCmd            string `json:"agent_cmd,omitempty"`
+	// RemoteImages lists the hosts whose http(s) images and media the review
+	// page loads without a click: "img.shields.io", "*.githubusercontent.com"
+	// (subdomains only), or "*" for any host. Every other remote image shows
+	// a click-to-load placeholder, and the page's Content-Security-Policy
+	// blocks it. Global-only: an agent can write the project config, and
+	// loading a URL it wrote sends whatever the URL encodes to that host.
+	RemoteImages       []string `json:"remote_images,omitempty"`
+	NoIntegrationCheck bool     `json:"no_integration_check,omitempty"`
+	NoUpdateCheck      bool     `json:"no_update_check,omitempty"`
+	AgentCmd           string   `json:"agent_cmd,omitempty"`
 	// PlanApproveMode selects the Claude Code permission mode after a plan-hook
 	// approval. Global-only so a repository cannot weaken a user's permission
 	// policy. Empty leaves Claude Code's current behavior unchanged.
@@ -64,6 +73,12 @@ type Config struct {
 	LiveCookieFile        string            `json:"live_cookie_file,omitempty"`
 	LiveCDPURL            string            `json:"live_cdp_url,omitempty"`
 	Prompts               map[string]string `json:"prompts,omitempty"`
+	// Languages maps file patterns (MatchPattern syntax) to the language Crit
+	// reviews matching files as: "markdown" for a document view, "text" for
+	// no highlighting, or a Shiki grammar name. Global and project maps are
+	// unioned; the project wins for the same pattern. Validated at startup
+	// against the grammars in web/pierre/languages.json.
+	Languages map[string]string `json:"languages,omitempty"`
 	// Hooks are shell commands/scripts executed at the same finish lifecycle
 	// points as prompt templates (on_finish_unresolved / on_finish_approved,
 	// optionally mode-suffixed :files/:diff/:live/:preview). Values use the
@@ -159,6 +174,7 @@ func defaultConfig() generatedConfig {
 		},
 		AutoViewedPatterns:  []string{},
 		DefaultMarkdownView: "",
+		RemoteImages:        []string{},
 		AgentCmd:            "",
 		PlanApproveMode:     "",
 		CleanupOnApprove:    true,
@@ -170,6 +186,7 @@ func defaultConfig() generatedConfig {
 		GitLabURL:           "https://gitlab.com",
 		Prompts:             map[string]string{},
 		Hooks:               map[string]string{},
+		Languages:           map[string]string{},
 	}
 }
 
@@ -187,6 +204,7 @@ type generatedConfig struct {
 	IgnorePatterns      []string `json:"ignore_patterns"`
 	AutoViewedPatterns  []string `json:"auto_viewed_patterns"`
 	DefaultMarkdownView string   `json:"default_markdown_view"`
+	RemoteImages        []string `json:"remote_images"`
 	NoIntegrationCheck  bool     `json:"no_integration_check"`
 	NoUpdateCheck       bool     `json:"no_update_check"`
 	DisableStats        bool     `json:"disable_stats"`
@@ -205,6 +223,7 @@ type generatedConfig struct {
 	GitLabURL       string            `json:"gitlab_url"`
 	Prompts         map[string]string `json:"prompts"`
 	Hooks           map[string]string `json:"hooks"`
+	Languages       map[string]string `json:"languages"`
 }
 
 func (c generatedConfig) String() string {
@@ -265,6 +284,19 @@ func LoadConfigFile(path string) (Config, ConfigPresence, error) {
 	_, presence.CleanupOnApprove = raw["cleanup_on_approve"]
 	_, presence.NotifyOnRoundReady = raw["notify_on_round_ready"]
 
+	// encoding/json stops at the first error from a custom unmarshaler, so a
+	// bad port would drop every key after it. Check it alone and drop it.
+	if rawPort, ok := raw["port"]; ok {
+		var port PortRange
+		if portErr := port.UnmarshalJSON(rawPort); portErr != nil {
+			fmt.Fprintf(os.Stderr, "Warning: invalid port %s in %s (%v); ignoring\n", rawPort, path, portErr)
+			delete(raw, "port")
+			if data, err = json.Marshal(raw); err != nil {
+				return cfg, presence, fmt.Errorf("parsing %s: %w", path, err)
+			}
+		}
+	}
+
 	if err := json.Unmarshal(data, &cfg); err != nil {
 		return cfg, presence, fmt.Errorf("parsing %s: %w", path, err)
 	}
@@ -272,6 +304,7 @@ func LoadConfigFile(path string) (Config, ConfigPresence, error) {
 		fmt.Fprintf(os.Stderr, "Warning: invalid default_markdown_view %q in %s (want \"diff\" or \"document\"); ignoring\n", cfg.DefaultMarkdownView, path)
 		cfg.DefaultMarkdownView = ""
 	}
+	cfg.RemoteImages = normalizeRemoteImages(cfg.RemoteImages, path)
 	return cfg, presence, nil
 }
 
@@ -284,7 +317,7 @@ func LoadConfigFile(path string) (Config, ConfigPresence, error) {
 func mergeConfigs(global, project Config, projectPresence ConfigPresence) Config {
 	merged := global
 	// Sharing destinations and all credentials are global-only.
-	if project.Port != 0 {
+	if !project.Port.IsZero() {
 		merged.Port = project.Port
 	}
 	// Security: host is intentionally NOT merged from project config.
@@ -330,7 +363,9 @@ func mergeConfigs(global, project Config, projectPresence ConfigPresence) Config
 	// close_on_approve_after_ms so a project repo cannot force the reviewer's
 	// tab to auto-close — that's a personal preference, not a repo policy;
 	// stale_review_days so a project repo cannot shorten the retention of
-	// every other project's reviews.
+	// every other project's reviews;
+	// remote_images so an agent that writes the project config cannot make the
+	// reviewer's browser fetch URLs it chose (see Config.RemoteImages).
 	// live_cookie/live_cookie_file/live_cdp_url DO merge from project config — common for local
 	// dev auth. Prefer live_cookie_file pointing at a gitignored path (e.g.
 	// .crit/live-cookies.txt) over committing live_cookie inline. live_cdp_url
@@ -344,6 +379,7 @@ func mergeConfigs(global, project Config, projectPresence ConfigPresence) Config
 	merged.DefaultMarkdownView = preferProjectString(project.DefaultMarkdownView, merged.DefaultMarkdownView)
 	mergeProjectPrompts(&merged, project)
 	mergeProjectHooks(&merged, project)
+	mergeProjectLanguages(&merged, project)
 	return merged
 }
 
@@ -374,6 +410,49 @@ func mergePresenceBools(merged, project *Config, presence ConfigPresence) {
 	}
 }
 
+// normalizeRemoteImages lowercases remote_images entries and drops the ones
+// that are not a host name, "*.host", or "*", with a warning naming path.
+// Entries end up in the page's Content-Security-Policy, so nothing else
+// (schemes, paths, spaces, quotes) may pass.
+func normalizeRemoteImages(patterns []string, path string) []string {
+	if len(patterns) == 0 {
+		return patterns
+	}
+	out := make([]string, 0, len(patterns))
+	for _, p := range patterns {
+		norm := strings.ToLower(strings.TrimSpace(p))
+		if !ValidRemoteImagePattern(norm) {
+			fmt.Fprintf(os.Stderr, "Warning: invalid remote_images entry %q in %s (want a host such as \"img.shields.io\", \"*.example.com\", or \"*\"); ignoring\n", p, path)
+			continue
+		}
+		out = append(out, norm)
+	}
+	return out
+}
+
+// ValidRemoteImagePattern reports whether p is an allowed remote_images entry:
+// "*", a lowercase host name, or "*." followed by one.
+func ValidRemoteImagePattern(p string) bool {
+	if p == "*" {
+		return true
+	}
+	p = strings.TrimPrefix(p, "*.")
+	if p == "" || len(p) > 253 {
+		return false
+	}
+	for _, label := range strings.Split(p, ".") {
+		if label == "" || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for _, r := range label {
+			if (r < 'a' || r > 'z') && (r < '0' || r > '9') && r != '-' {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // validDefaultMarkdownView reports whether v is an allowed
 // default_markdown_view value. Empty means unset (today's behavior).
 func validDefaultMarkdownView(v string) bool {
@@ -399,6 +478,19 @@ func mergeProjectPrompts(merged *Config, project Config) {
 	}
 }
 
+// mergeProjectLanguages unions project language patterns onto merged; the
+// project wins for a pattern both files set.
+// It copies into a new map so the global config's map is never written.
+func mergeProjectLanguages(merged *Config, project Config) {
+	if len(project.Languages) == 0 {
+		return
+	}
+	languages := make(map[string]string, len(merged.Languages)+len(project.Languages))
+	maps.Copy(languages, merged.Languages)
+	maps.Copy(languages, project.Languages)
+	merged.Languages = languages
+}
+
 // mergeProjectHooks unions project hook config onto merged (project overrides
 // per key), mirroring mergeProjectPrompts.
 func mergeProjectHooks(merged *Config, project Config) {
@@ -417,24 +509,26 @@ func mergeProjectHooks(merged *Config, project Config) {
 // projectDir is the repo root (or cwd if not in a git repo).
 // Runtime defaults (ignore_patterns) are applied when no config file
 // explicitly sets those fields.
-func LoadConfig(projectDir string) Config {
+func LoadConfig(projectDir string) Config { //nolint:gocyclo // Config precedence is kept explicit for auditability.
 	// 1. Global config
 	global, globalPresence, err := LoadConfigFile(GlobalConfigPath())
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Warning: reading global config: %v\n", err)
 	}
 
-	// 2. Project config (skip if same file as global config, e.g. when CWD is home dir)
+	// 2. Project config (skip a user-level config file, e.g. when CWD is home dir)
 	var project Config
 	var projectPresence ConfigPresence
 	projectConfigPath := filepath.Join(projectDir, ".crit.config.json")
-	globalAbs, _ := filepath.Abs(GlobalConfigPath())
-	projectAbs, _ := filepath.Abs(projectConfigPath)
-	if globalAbs != projectAbs {
+	if !isUserConfigFile(projectConfigPath) {
 		project, projectPresence, err = LoadConfigFile(projectConfigPath)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Warning: reading project config: %v\n", err)
 		}
+	}
+
+	if len(project.RemoteImages) > 0 {
+		fmt.Fprintf(os.Stderr, "Warning: remote_images in %s is ignored; set it in %s (global-only)\n", projectConfigPath, GlobalConfigPath())
 	}
 
 	// 3. Merge global + project
@@ -492,9 +586,7 @@ func LoadPromptMaps(projectDir string) (global, project map[string]string) {
 	global = globalCfg.Prompts
 
 	projectConfigPath := filepath.Join(projectDir, ".crit.config.json")
-	globalAbs, _ := filepath.Abs(GlobalConfigPath())
-	projectAbs, _ := filepath.Abs(projectConfigPath)
-	if globalAbs != projectAbs {
+	if !isUserConfigFile(projectConfigPath) {
 		projectCfg, _, err := LoadConfigFile(projectConfigPath)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Warning: reading project config: %v\n", err)
@@ -515,9 +607,7 @@ func LoadHookMaps(projectDir string) (global, project map[string]string) {
 	global = globalCfg.Hooks
 
 	projectConfigPath := filepath.Join(projectDir, ".crit.config.json")
-	globalAbs, _ := filepath.Abs(GlobalConfigPath())
-	projectAbs, _ := filepath.Abs(projectConfigPath)
-	if globalAbs != projectAbs {
+	if !isUserConfigFile(projectConfigPath) {
 		projectCfg, _, err := LoadConfigFile(projectConfigPath)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Warning: reading project config: %v\n", err)
@@ -528,16 +618,69 @@ func LoadHookMaps(projectDir string) (global, project map[string]string) {
 	return global, project
 }
 
-// GlobalConfigPath returns the path to the global config file.
+// GlobalConfigPath returns the path to the global config file:
+// ~/.config/crit/config.json, or the legacy ~/.crit.config.json when that is
+// the one in use (see internal/userdirs).
 func GlobalConfigPath() string {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return ""
 	}
-	return filepath.Join(home, ".crit.config.json")
+	return userdirs.ConfigFile(home)
 }
 
-// SaveGlobalConfig performs a read-modify-write on ~/.crit.config.json.
+// isUserConfigFile reports whether path is a user-level config file rather
+// than a project one: the global config in use, or the legacy
+// ~/.crit.config.json. Run from the home directory, crit would otherwise load
+// ~/.crit.config.json as project config once the global config is the XDG
+// file (a copy left behind after a move, say).
+func isUserConfigFile(path string) bool {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return false
+	}
+	if global, err := filepath.Abs(GlobalConfigPath()); err == nil && global == abs {
+		return true
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return false
+	}
+	legacy, err := filepath.Abs(userdirs.LegacyConfigFile(home))
+	return err == nil && legacy == abs
+}
+
+// GlobalConfigDisplayPath is GlobalConfigPath for user-facing text, with the
+// home directory shortened to "~". It falls back to the legacy name when the
+// home directory is unknown.
+func GlobalConfigDisplayPath() string {
+	path := GlobalConfigPath()
+	if path == "" {
+		return "~/.crit.config.json"
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return path
+	}
+	if rel, err := filepath.Rel(home, path); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "~/" + filepath.ToSlash(rel)
+	}
+	return path
+}
+
+// CustomCSSPath is where crit looks for the user's own stylesheet:
+// ~/.config/crit/custom.css (or the legacy ~/.crit/custom.css). It lives in
+// the user's config directory, so a project repo
+// cannot supply or redirect it. Empty when the home directory is unknown.
+func CustomCSSPath() string {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return ""
+	}
+	return userdirs.CustomCSS(home)
+}
+
+// SaveGlobalConfig performs a read-modify-write on the global config file.
 // It uses map[string]json.RawMessage to preserve unknown keys.
 // The apply function receives the raw map and should set or delete keys as needed.
 // The file is written with 0600 permissions since it is a user-private config file.

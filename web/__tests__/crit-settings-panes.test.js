@@ -125,6 +125,8 @@ test('renderSettingsTab: code-review mode renders theme + width + hide-resolved'
   assert.match(html, /data-settings-width="compact"/);
   assert.match(html, /data-settings-width="default"/);
   assert.match(html, /data-settings-width="wide"/);
+  assert.match(html, /data-settings-width="default" aria-pressed="true"/);
+  assert.match(html, /data-settings-width="wide" aria-pressed="false"/);
   assert.match(html, /id="hideResolvedToggle"/);
 });
 
@@ -389,6 +391,66 @@ test('renderSettingsTab: leaves missing integrations to the Updates tab', () => 
   assert.doesNotMatch(pane.innerHTML, /crit install cursor/);
 });
 
+function renderCustomCSS(cfg, opts) {
+  const { panes: sp } = loadPanes((opts && opts.cookie) || '');
+  const pane = makePane();
+  sp.renderSettingsTab(pane, {
+    mode: (opts && opts.mode) || 'code-review',
+    cfg: Object.assign({ no_integration_check: true }, cfg),
+    show: { agent: false },
+    hooks: { applyTheme: () => {}, applyWidth: () => {}, getHideResolved: () => false, setHideResolved: () => {} },
+  });
+  return pane.innerHTML;
+}
+
+test('renderSettingsTab: custom CSS card and switch when the file exists', () => {
+  const html = renderCustomCSS({ custom_css_path: '/home/u/.crit/custom.css', custom_css_exists: true });
+  assert.match(html, /Custom CSS[\s\S]*Found/);
+  assert.match(html, /data-copy="\/home\/u\/\.crit\/custom\.css"/);
+  assert.match(html, /id="customCSSToggle"[^>]* checked/);
+});
+
+test('renderSettingsTab: custom CSS switch reflects the saved setting', () => {
+  const cookie = 'crit-settings=' + encodeURIComponent(JSON.stringify({ customCSS: false }));
+  const html = renderCustomCSS({ custom_css_path: '/p', custom_css_exists: true }, { cookie });
+  assert.match(html, /id="customCSSToggle"/);
+  assert.doesNotMatch(html, /id="customCSSToggle"[^>]* checked/);
+});
+
+test('renderSettingsTab: custom CSS card shows None with a docs link, and no switch, without the file', () => {
+  const html = renderCustomCSS({ custom_css_path: '/p', custom_css_exists: false });
+  assert.match(html, /Custom CSS[\s\S]*None/);
+  assert.match(html, /href="https:\/\/github\.com\/tomasz-tomczyk\/crit#custom-styles"/);
+  assert.doesNotMatch(html, /customCSSToggle/);
+});
+
+test('renderSettingsTab: custom CSS card shown in live mode', () => {
+  const html = renderCustomCSS({ custom_css_path: '/p', custom_css_exists: true }, { mode: 'live' });
+  assert.match(html, /Custom CSS[\s\S]*Found/);
+  assert.match(html, /id="customCSSToggle"/);
+});
+
+test('renderSettingsTab: copy prompt on finish switch is off by default in both modes', () => {
+  for (const mode of ['code-review', 'live']) {
+    const html = renderCustomCSS({}, { mode });
+    assert.match(html, /Copy prompt on finish/, mode);
+    assert.match(html, /id="copyPromptOnFinishToggle"/, mode);
+    assert.doesNotMatch(html, /id="copyPromptOnFinishToggle"[^>]* checked/, mode);
+  }
+});
+
+test('renderSettingsTab: copy prompt on finish switch reflects the saved setting', () => {
+  const cookie = 'crit-settings=' + encodeURIComponent(JSON.stringify({ copyPromptOnFinish: true }));
+  const html = renderCustomCSS({}, { cookie });
+  assert.match(html, /id="copyPromptOnFinishToggle"[^>]* checked/);
+});
+
+test('renderSettingsTab: no custom CSS card, or Configuration section, without a path', () => {
+  const html = renderCustomCSS({});
+  assert.doesNotMatch(html, /Custom CSS/);
+  assert.doesNotMatch(html, /Configuration/);
+});
+
 test('renderSettingsTab: opts.show overrides defaults', () => {
   const sp = loadShared();
   const pane = makePane();
@@ -565,4 +627,86 @@ test('renderShortcutsPane: defaults to code-review when no opts passed', () => {
   // Sanity: code-review-only entries appear (legacy behaviour preserved)
   assert.match(pane.innerHTML, /<kbd>j<\/kbd>/);
   assert.doesNotMatch(pane.innerHTML, /Toggle pin mode/);
+});
+
+// --- Selection toolbar and comment templates ---
+
+function toolbarHooks(pinnedCount) {
+  const toolbar = require(path.join(__dirname, '..', 'crit-selection-toolbar.js'));
+  return Object.assign(paletteHooks(), {
+    selectionToolbar: toolbar,
+    commentTemplates: {
+      getPinnedTemplates: () => new Array(pinnedCount).fill({}),
+      onChange: () => {},
+    },
+  });
+}
+
+test('renderSettingsTab: Selection toolbar has its switch, then Advanced with position, style, shortcuts and templates', () => {
+  const { panes } = loadPanes();
+  const pane = makePane();
+  panes.renderSettingsTab(pane, { mode: 'code-review', cfg: {}, hooks: toolbarHooks(2) });
+  const html = pane.innerHTML;
+  assert.match(html, /id="toolbarEnabledToggle"[^>]* checked/);
+  assert.match(html, /<details class="settings-advanced" id="toolbarAdvanced">/);
+  const select = html.match(/<select[^>]*id="selectionToolbarSelect"[^>]*>([\s\S]*?)<\/select>/)[1];
+  assert.match(select, /^<option value="top-cursor" selected>Top, closest to the cursor<\/option><option value="bottom-cursor">/);
+  assert.match(select, /value="bottom-center"/);
+  assert.doesNotMatch(select, /value="off"/);
+  assert.deepEqual([...html.matchAll(/data-toolbar-style="([^"]+)" aria-pressed="(true|false)">([^<]+)</g)].map((m) => [m[1], m[2], m[3]]),
+    [['icon', 'false', 'Icon'], ['text', 'false', 'Text'], ['both', 'true', 'Both']]);
+  assert.match(html, /class="settings-pill-btn active" data-toolbar-style="both"/);
+  // Hide switches, off by default like "Hide resolved comments".
+  assert.match(html, />Hide Comment shortcut</);
+  assert.match(html, />Hide comment templates</);
+  assert.doesNotMatch(html, /id="toolbarShortcutsToggle"[^>]* checked/);
+  assert.doesNotMatch(html, /id="toolbarTemplatesToggle"[^>]* checked/);
+  assert.match(html, /One-click comments beside Comment · 2 in the toolbar/);
+  assert.match(html, /id="manageTemplatesBtn">Manage comment templates</);
+  assert.doesNotMatch(html, /id="settingsTemplates"/);
+});
+
+test('renderSettingsTab: Advanced hides while the selection toolbar is off', () => {
+  const settings = { selectionToolbarEnabled: false, selectionToolbarButtonStyle: 'icon', selectionToolbarTemplates: false };
+  const { panes } = loadPanes('crit-settings=' + encodeURIComponent(JSON.stringify(settings)));
+  const pane = makePane();
+  panes.renderSettingsTab(pane, { mode: 'code-review', cfg: {}, hooks: toolbarHooks(0) });
+  const html = pane.innerHTML;
+  assert.doesNotMatch(html, /id="toolbarEnabledToggle"[^>]* checked/);
+  assert.match(html, /<details class="settings-advanced" id="toolbarAdvanced" hidden>/);
+  assert.match(html, /class="settings-pill-btn active" data-toolbar-style="icon"/);
+  assert.match(html, /id="toolbarTemplatesToggle"[^>]* checked/);
+});
+
+test('renderShortcutsPane: comment templates with a shortcut close the list', () => {
+  const { panes } = loadPanes();
+  const pane = makePane();
+  const templates = {
+    getTemplateItems: () => [
+      { index: 0, text: 'Accepted', title: '', emoji: '👍', shortcut: 'Alt+p' },
+      { index: 1, text: 'Nice', title: '', emoji: '', shortcut: '' },
+      { index: 2, text: 'Please add tests', title: 'Ask for tests', emoji: '🧪', shortcut: 'x' },
+    ],
+    templateLabel: (t) => t.title || t.text,
+    onChange: () => {},
+  };
+  panes.renderShortcutsPane(pane, { mode: 'code-review', templates: templates });
+  const html = pane.innerHTML;
+  const group = html.slice(html.lastIndexOf('shortcuts-group-label'));
+  assert.match(group, /^shortcuts-group-label">Comment templates</);
+  assert.deepEqual([...group.matchAll(/data-template-index="(\d+)"/g)].map((m) => m[1]), ['0', '2']);
+  assert.match(group, /<kbd>Alt<\/kbd>\+<kbd>p<\/kbd>/);
+  assert.match(group, /Comment the selection: Ask for tests/);
+  // Same name as restoreBindingLabel gives it after a capture.
+  assert.match(group, /aria-label="Change shortcut for Comment &quot;Accepted&quot;"/);
+});
+
+test('renderShortcutsPane: no template group without templates that have a shortcut', () => {
+  const { panes } = loadPanes();
+  const pane = makePane();
+  panes.renderShortcutsPane(pane, {
+    mode: 'code-review',
+    templates: { getTemplateItems: () => [{ index: 0, text: 'Nice', shortcut: '' }], templateLabel: (t) => t.text, onChange: () => {} },
+  });
+  assert.doesNotMatch(pane.innerHTML, />Comment templates</);
 });

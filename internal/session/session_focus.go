@@ -66,6 +66,12 @@ type Focus struct {
 	HeadRefName       string    `json:"head_ref_name,omitempty"`
 	DiffScope         DiffScope `json:"diff_scope,omitempty"`
 	IsStacked         bool      `json:"is_stacked,omitempty"`
+
+	// HeadRef is the head of a --range as typed, when it names a ref that
+	// moves (HEAD, a branch) rather than a commit. HeadSHA is that ref
+	// resolved when the session started; FollowRangeHead re-resolves it at
+	// the start of each round so the review shows the agent's new commits.
+	HeadRef string `json:"head_ref,omitempty"`
 }
 
 // ReadOnly reports whether comments may be added/edited in this focus.
@@ -175,18 +181,36 @@ func visibleInFocusKey(c Comment, key string, f Focus) bool {
 	return c.DiffScope == ""
 }
 
+// ScopeFromFocus returns the scope for comments written against f from
+// outside the daemon (crit comment, pull, push, hosted merge), stamped with
+// diffScope. It copies every field focusKeyFor reads, so the comments get
+// the same focus key as the daemon's view of f.
+func ScopeFromFocus(f Focus, diffScope string) InheritedScope {
+	return InheritedScope{
+		HeadSHA:           f.HeadSHA,
+		BaseSHA:           f.BaseSHA,
+		Forge:             f.Forge,
+		ChangeNumber:      f.ChangeNumber,
+		DiffScope:         diffScope,
+		RemoteBaseProject: f.RemoteBaseProject,
+		RemoteHost:        f.RemoteHost,
+	}
+}
+
 // AsFocus returns a synthetic Focus that produces the same stamping as this scope.
 func (s InheritedScope) AsFocus() Focus {
 	if s.DiffScope == "" {
 		return Focus{Kind: FocusWorkingTree}
 	}
 	return Focus{
-		Kind:         FocusRange,
-		HeadSHA:      s.HeadSHA,
-		BaseSHA:      s.BaseSHA,
-		Forge:        s.Forge,
-		ChangeNumber: s.ChangeNumber,
-		DiffScope:    DiffScope(s.DiffScope),
+		Kind:              FocusRange,
+		HeadSHA:           s.HeadSHA,
+		BaseSHA:           s.BaseSHA,
+		Forge:             s.Forge,
+		ChangeNumber:      s.ChangeNumber,
+		DiffScope:         DiffScope(s.DiffScope),
+		RemoteBaseProject: s.RemoteBaseProject,
+		RemoteHost:        s.RemoteHost,
 	}
 }
 
@@ -245,7 +269,7 @@ func (s *Session) SetFocus(f Focus) error {
 
 	// Hold writeMu across the rest of SetFocus to serialize with the
 	// debounce-timer callback in scheduleWrite. Without this, a timer that
-	// fires after our WriteFiles() flush below — but before
+	// fires after our flush below — but before
 	// persistActiveDiffScope — would race the swap: it would snapshot the
 	// new Focus's (empty) Files alongside the OLD ActiveDiffScope on disk,
 	// producing a torn intermediate state where comments authored under
@@ -254,7 +278,7 @@ func (s *Session) SetFocus(f Focus) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 
-	// Cancel any pending debounce timer outright. WriteFiles below flushes
+	// Cancel any pending debounce timer outright. The flush below writes
 	// in-memory state synchronously, so a deferred fire would write nothing
 	// new — but stopping it removes the chance that it sneaks in between
 	// our two locked critical sections (the swap and persistActiveDiffScope).
@@ -264,12 +288,19 @@ func (s *Session) SetFocus(f Focus) error {
 	}
 	s.mu.Unlock()
 
-	// Flush any pending debounced WriteFiles BEFORE we replace s.Files.
+	// Flush any pending debounced write BEFORE we replace s.Files.
 	// Without this, recent in-memory comments (authored within the last
 	// 200ms) live only in s.Files and would be lost when buildFilesForFocus
-	// returns a fresh slice with empty Comments. WriteFiles is idempotent
-	// when there's nothing pending.
-	s.WriteFiles()
+	// returns a fresh slice with empty Comments. writeFilesErr is idempotent
+	// when there's nothing pending. When the flush fails, stop here: the
+	// swap would drop the comments that did not reach disk.
+	if err := s.writeFilesErr(); err != nil {
+		// Retry later, so the unsaved comments do not wait for the next edit.
+		s.mu.Lock()
+		s.scheduleWrite()
+		s.mu.Unlock()
+		return fmt.Errorf("saving comments before changing focus: %w", err)
+	}
 
 	// Snapshot for rollback.
 	s.mu.Lock()
@@ -311,7 +342,7 @@ func (s *Session) SetFocus(f Focus) error {
 	s.mu.Unlock()
 
 	if err := s.persistActiveDiffScope(string(f.DiffScope)); err != nil {
-		// Roll back in-memory state. The WriteFiles() flush at the top of
+		// Roll back in-memory state. The flush at the top of
 		// SetFocus persisted the pre-swap state to disk; loadCritJSON only
 		// reads, and persistActiveDiffScope failed before mutating the file —
 		// so disk still reflects the old focus and rollback is complete.
@@ -345,6 +376,334 @@ func (s *Session) SetFocus(f Focus) error {
 	})
 	s.notify(SSEEvent{Type: "focus-changed", Content: string(payload)})
 	return nil
+}
+
+// RangeHeadMove is what FollowRangeHead did. NewHead is empty when the focus
+// did not move.
+type RangeHeadMove struct {
+	OldHead, NewHead string
+	// Rewritten is set when the old head is not an ancestor of the new one:
+	// the branch was rebased or amended rather than extended.
+	Rewritten bool
+	// Carried counts the comments moved onto the new head, review-level
+	// comments included.
+	Carried int
+}
+
+// FollowRangeHead moves a range focus whose head was given as a ref (HEAD,
+// a branch) to the commit that ref points at now. The daemon calls it when
+// the agent starts a new round: without it, a review started with
+// `--range base..HEAD` keeps showing the commit HEAD was at when the daemon
+// started, round after round. The comments made at the old head are
+// carried forward, also when the branch was rebased (#1253). The result is
+// saved before returning, because the round that follows clears the
+// in-memory comments and reloads them from disk.
+func (s *Session) FollowRangeHead() (RangeHeadMove, error) {
+	s.mu.RLock()
+	f := s.Focus
+	vc := s.VCS
+	repoRoot := s.RepoRoot
+	remoteFiles := s.RemoteFiles
+	branch := s.Branch
+	s.mu.RUnlock()
+	if f.Kind != FocusRange || f.ChangeNumber > 0 || f.HeadRef == "" || remoteFiles || vc == nil {
+		return RangeHeadMove{}, nil
+	}
+	head, err := vcs.ResolveCommitOID(vc, f.HeadRef, repoRoot)
+	if err != nil {
+		return RangeHeadMove{}, fmt.Errorf("resolving range head %q: %w", f.HeadRef, err)
+	}
+	if head == f.HeadSHA {
+		return RangeHeadMove{}, nil
+	}
+	mv := RangeHeadMove{OldHead: f.HeadSHA, NewHead: head}
+	mv.Rewritten = branchRewritten(f, head, branch, vc, repoRoot)
+	f.HeadSHA = head
+	// Keep a label the picker set (a branch name); refresh a "base..head" one.
+	if f.Label == "" || f.Label == shortRangeLabel(f.BaseSHA, mv.OldHead) {
+		f.Label = shortRangeLabel(f.BaseSHA, head)
+	}
+	if err := s.SetFocus(f); err != nil {
+		return RangeHeadMove{}, err
+	}
+	s.mu.RLock()
+	f = s.Focus
+	s.mu.RUnlock()
+	mv.Carried = s.carryForwardRangeComments(f, vc, repoRoot, mv.OldHead, mv.Rewritten)
+	if err := s.SyncWriteFiles(); err != nil {
+		return RangeHeadMove{}, fmt.Errorf("saving comments after moving range head: %w", err)
+	}
+	return mv, nil
+}
+
+// WithHeadRefAtTip marks a range picked in the UI as following HEAD when it
+// ends at the commit HEAD is on: the stack picker's current layer, or the
+// "Resume" pill back to it. The picker sends commits only, so without this
+// a review switched to the branch tip stays on that commit once the agent
+// commits on top, and its comments stay behind (#1148). A range ending
+// anywhere else stays pinned, as do PR/MR ranges and ranges that already
+// name a ref. Returns f unchanged when HEAD can't be resolved.
+func (s *Session) WithHeadRefAtTip(f Focus) Focus {
+	if f.Kind != FocusRange || f.ChangeNumber > 0 || f.HeadRef != "" || f.HeadSHA == "" {
+		return f
+	}
+	s.mu.RLock()
+	vc := s.VCS
+	repoRoot := s.RepoRoot
+	remoteFiles := s.RemoteFiles
+	s.mu.RUnlock()
+	if vc == nil || remoteFiles {
+		return f
+	}
+	head, err := vcs.ResolveCommitOID(vc, "HEAD", repoRoot)
+	if err != nil {
+		return f
+	}
+	picked, err := vcs.ResolveCommitOID(vc, f.HeadSHA, repoRoot)
+	if err != nil || picked != head {
+		return f
+	}
+	f.HeadRef = "HEAD"
+	return f
+}
+
+// branchRewritten reports whether a range head that moved to head was
+// rewritten (rebased, amended) rather than moved forward: the old head is not
+// an ancestor of the new one, but the range's base still is. A range that
+// follows HEAD must also still be on the review's branch, so checking out
+// another branch from the same base doesn't count. A range that follows a
+// named branch is that branch. Any git error counts as not rewritten, which
+// carries only what the ancestor rule allows.
+func branchRewritten(f Focus, head, branch string, vc vcs.VCS, repoRoot string) bool {
+	if anc, err := isAncestor(vc, f.HeadSHA, head, repoRoot); err != nil || anc {
+		return false
+	}
+	if anc, err := isAncestor(vc, f.BaseSHA, head, repoRoot); err != nil || !anc {
+		return false
+	}
+	if f.HeadRef != "HEAD" {
+		return true
+	}
+	if branch == "" {
+		return false
+	}
+	tip, err := vcs.ResolveCommitOID(vc, branch, repoRoot)
+	return err == nil && tip == head
+}
+
+// isAncestor reports whether commit a is an ancestor of (or the same as)
+// commit b. Callers decide what a git error means: git merge-base exits 1
+// for commits with no common ancestor, so an error is not a "yes".
+func isAncestor(vc vcs.VCS, a, b, repoRoot string) (bool, error) {
+	mb, err := vc.MergeBaseOf(a, b, repoRoot)
+	if err != nil {
+		return false, err
+	}
+	return strings.TrimSpace(mb) == a, nil
+}
+
+// shortRangeLabel is the "base..head" label of a range focus, with 7-character
+// SHAs, as --range sets it.
+func shortRangeLabel(base, head string) string {
+	return vcs.ShortSHA(base) + ".." + vcs.ShortSHA(head)
+}
+
+// carryForwardRangeComments re-keys comments made at an older head of the
+// same range so they stay visible in focus f, the focus the session just
+// moved to. A range focus without a PR/MR number keys comments by
+// "range:<base>..<head>", so when the branch gains commits and the review
+// moves to the new head, the comments of earlier rounds no longer match it
+// and disappear (#1148). A comment is carried forward when its key has f's
+// base and its head is an ancestor of f's head. Line comments are re-anchored
+// from the old head's content to the new head's, as the round carry-forward
+// does, and marked Drifted when their anchor is gone. Comments of other
+// ranges (another base, or a head that is not an ancestor) keep their key.
+//
+// When rewritten is set, the branch was rebased or amended (#1253): its new
+// commits no longer descend from the old ones, so the ancestor check against
+// f's head would carry nothing. The comments at oldHead, the head the review
+// moved from, and at heads oldHead descends from (earlier rounds) are carried
+// then. A same-base range at another head, such as a sibling branch opened
+// after switching branches, keeps its comments. The base does not move, so
+// old-side comments keep their lines.
+//
+// SetFocus does not call it: switching views in the stack picker keeps each
+// view's comments to itself, since a branch stacked on top also descends
+// from the older head. Only a caller that moves the review along the same
+// branch between rounds carries comments forward. Call it after SetFocus(f).
+// Returns how many comments were carried.
+func (s *Session) carryForwardRangeComments(f Focus, v vcs.VCS, repoRoot, oldHead string, rewritten bool) int {
+	if f.Kind != FocusRange || f.ChangeNumber > 0 || v == nil || f.BaseSHA == "" || f.HeadSHA == "" {
+		return 0
+	}
+	cf := rangeCarryForward{prefix: "range:" + f.BaseSHA + "..", newKey: focusKeyFor(f)}
+	need := s.collectOlderRangeHeads(&cf)
+	if len(cf.heads) == 0 {
+		return 0
+	}
+	// Without a rewrite, carry heads the new head descends from: the same
+	// branch, moved forward. After a rewrite, carry the old head and heads it
+	// descends from: the same branch before the rebase.
+	target := f.HeadSHA
+	if rewritten {
+		target = oldHead
+	}
+	for h := range cf.heads {
+		if h == target {
+			continue // already marked by collectOlderRangeHeads
+		}
+		anc, err := isAncestor(v, h, target, repoRoot)
+		cf.heads[h] = err == nil && anc
+	}
+	// Read the contents outside the lock: git I/O.
+	contents := s.readRangeContents(f, cf, need)
+	return s.applyRangeCarryForward(cf, f.HeadSHA, contents)
+}
+
+// readRangeContents reads each file with carried comments at its older heads
+// and at f's head.
+func (s *Session) readRangeContents(f Focus, cf rangeCarryForward, need map[string]rangeFileNeed) map[string]map[string]rangeContents {
+	contents := make(map[string]map[string]rangeContents, len(need))
+	for path, n := range need {
+		newData, newOK := s.readRangeFile(f, f.HeadSHA, path)
+		for h := range n.heads {
+			if !cf.heads[h] {
+				continue
+			}
+			oldData, oldOK := s.readRangeFile(f, h, path)
+			if !oldOK && n.oldPath != "" {
+				oldData, oldOK = s.readRangeFile(f, h, n.oldPath)
+			}
+			if contents[path] == nil {
+				contents[path] = map[string]rangeContents{}
+			}
+			contents[path][h] = rangeContents{string(oldData), string(newData), oldOK && newOK}
+		}
+	}
+	return contents
+}
+
+// readRangeFile reads path at sha and reports whether it exists there.
+// ReadFileAtSHA returns (nil, nil) for a path missing at sha, so a nil read
+// counts as missing. An empty file reads as nil too, which is harmless here:
+// it has no lines for a comment to be anchored to.
+func (s *Session) readRangeFile(f Focus, sha, path string) ([]byte, bool) {
+	data, err := s.readFileAtSHAForFocus(f, sha, path)
+	return data, err == nil && data != nil
+}
+
+// rangeCarryForward is the state carryForwardRangeComments shares between steps.
+type rangeCarryForward struct {
+	prefix, newKey string
+	heads          map[string]bool // older head -> the new head descends from it
+}
+
+// olderHead returns the head of key when key is the same range at another
+// head, else "".
+func (cf rangeCarryForward) olderHead(key string) string {
+	if key == cf.newKey || !strings.HasPrefix(key, cf.prefix) {
+		return ""
+	}
+	return strings.TrimPrefix(key, cf.prefix)
+}
+
+// rangeContents is one file at an older head and at the new head.
+type rangeContents struct {
+	oldContent, newContent string
+	ok                     bool // both reads worked
+}
+
+type rangeFileNeed struct {
+	oldPath string
+	heads   map[string]bool
+}
+
+// collectOlderRangeHeads fills cf.heads with the older heads of the range that
+// comments were made at, and returns, per file, the heads its comments have.
+func (s *Session) collectOlderRangeHeads(cf *rangeCarryForward) map[string]rangeFileNeed {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	cf.heads = map[string]bool{}
+	need := map[string]rangeFileNeed{}
+	for _, fe := range s.Files {
+		for _, c := range fe.Comments {
+			h := cf.olderHead(c.FocusKey)
+			if h == "" {
+				continue
+			}
+			n, ok := need[fe.Path]
+			if !ok {
+				n = rangeFileNeed{oldPath: fe.OldPath, heads: map[string]bool{}}
+				need[fe.Path] = n
+			}
+			n.heads[h] = true
+			cf.heads[h] = true
+		}
+	}
+	for _, c := range s.reviewComments {
+		if h := cf.olderHead(c.FocusKey); h != "" {
+			cf.heads[h] = true
+		}
+	}
+	return need
+}
+
+// applyRangeCarryForward moves the comments of the older heads marked in
+// cf.heads onto newHead, and returns how many moved.
+func (s *Session) applyRangeCarryForward(cf rangeCarryForward, newHead string, contents map[string]map[string]rangeContents) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := 0
+	for _, fe := range s.Files {
+		for h, r := range contents[fe.Path] {
+			key := cf.prefix + h
+			var idx []int
+			var group []Comment
+			for i, c := range fe.Comments {
+				if c.FocusKey == key {
+					idx = append(idx, i)
+					group = append(group, c)
+				}
+			}
+			if r.ok {
+				group, _ = remapCommentsToContent(group, r.oldContent, r.newContent)
+			}
+			n += len(idx)
+			for j, i := range idx {
+				c := group[j]
+				if !r.ok && c.Scope != "file" && c.Side != "old" && c.StartLine > 0 {
+					// The file is missing at one of the heads: its lines can't be followed.
+					c.Drifted = true
+				}
+				c.FocusKey, c.HeadSHA = cf.newKey, newHead
+				fe.Comments[i] = c
+			}
+			s.dropOldPathCopiesLocked(fe, group)
+		}
+	}
+	for i, c := range s.reviewComments {
+		if h := cf.olderHead(c.FocusKey); h != "" && cf.heads[h] {
+			s.reviewComments[i].FocusKey, s.reviewComments[i].HeadSHA = cf.newKey, newHead
+			n++
+		}
+	}
+	// Schedule the save before releasing the lock: once pendingWrite is set,
+	// the external-change merge won't load the old keys back from disk.
+	s.scheduleWrite()
+	return n
+}
+
+// dropOldPathCopiesLocked keeps the review file from saving comments of a
+// renamed file twice. Comments load onto a renamed file through its old path,
+// and the review file still holds them there with their old key; recording
+// them as deleted at the old path drops that copy. Caller holds s.mu.
+func (s *Session) dropOldPathCopiesLocked(fe *FileEntry, carried []Comment) {
+	if fe.OldPath == "" || fe.OldPath == fe.Path {
+		return
+	}
+	for _, c := range carried {
+		s.trackDeletedComment(fe.OldPath, c.ID)
+	}
 }
 
 // validateFocusSHAs runs ensureSHAFetched for each SHA needed by the focus.
@@ -426,13 +785,15 @@ func (s *Session) persistActiveDiffScope(scope string) error {
 	if critPath == "" {
 		return nil
 	}
-	cj, err := readCritJSONFromDisk(critPath)
-	if err != nil {
-		// File may not exist yet — fall through and create one with just the scope.
-		cj = CritJSON{Files: map[string]CritJSONFile{}}
-	}
-	cj.ActiveDiffScope = scope
-	return saveCritJSONToDisk(critPath, cj)
+	return WithReviewWriteLock(critPath, func() error {
+		cj, err := readCritJSONFromDisk(critPath)
+		if err != nil {
+			// File may not exist yet — fall through and create one with just the scope.
+			cj = CritJSON{Files: map[string]CritJSONFile{}}
+		}
+		cj.ActiveDiffScope = scope
+		return saveCritJSONToDisk(critPath, cj)
+	})
 }
 
 // readFileAtSHA returns file content at the given SHA. When RemoteFiles is
@@ -533,6 +894,10 @@ func (s *Session) buildFilesForFocus(f Focus, v vcs.VCS, repoRoot string) ([]*Fi
 			return nil, "", err
 		}
 	}
+	s.mu.RLock()
+	ignorePatterns := s.IgnorePatterns
+	s.mu.RUnlock()
+	changes = filterBinary(config.FilterIgnored(changes, ignorePatterns))
 	var numstats map[string]vcs.NumstatEntry
 	if len(changes) > lazyFileThreshold {
 		// Between-SHA only — never fall back to working-tree numstat, which
@@ -550,12 +915,12 @@ func (s *Session) buildFilesForFocus(f Focus, v vcs.VCS, repoRoot string) ([]*Fi
 			OldPath:  fc.OldPath,
 			AbsPath:  filepath.Join(repoRoot, fc.Path),
 			Status:   fc.Status,
-			FileType: detectFileType(fc.Path),
+			FileType: detectFileType(s.languages, fc.Path),
 			Comments: []Comment{},
 		}
 		// Same eager/lazy split as NewGitSession: range focus is how --pr
 		// rebuilds the file list, so large doc PRs must not load every file.
-		if len(changes) > lazyFileThreshold && i >= lazyFileThreshold {
+		if isLazyIndex(len(changes), i) {
 			populateLazyFile(fe, fc, numstats, false)
 			out = append(out, fe)
 			continue
@@ -614,6 +979,7 @@ func (s *Session) buildFilesForWorkingTree(v vcs.VCS, repoRoot string) ([]*FileE
 			fmt.Fprintf(os.Stderr, "Warning: numstat failed: %v\n", nsErr)
 		}
 	}
+	diffs := batchDiffs(v, eagerDiffPaths(changes), baseRef, repoRoot)
 	out := make([]*FileEntry, 0, len(changes))
 	for i, fc := range changes {
 		fe := &FileEntry{
@@ -621,15 +987,15 @@ func (s *Session) buildFilesForWorkingTree(v vcs.VCS, repoRoot string) ([]*FileE
 			OldPath:  fc.OldPath,
 			AbsPath:  filepath.Join(repoRoot, fc.Path),
 			Status:   fc.Status,
-			FileType: detectFileType(fc.Path),
+			FileType: detectFileType(s.languages, fc.Path),
 			Comments: []Comment{},
 		}
-		if len(changes) > lazyFileThreshold && i >= lazyFileThreshold {
+		if isLazyIndex(len(changes), i) {
 			populateLazyFile(fe, fc, numstats, true)
 			out = append(out, fe)
 			continue
 		}
-		if !populateEagerFile(fe, fc, baseRef, repoRoot, v) {
+		if !populateEagerFile(fe, fc, baseRef, repoRoot, v, diffs) {
 			continue
 		}
 		out = append(out, fe)
@@ -759,13 +1125,25 @@ type scopedSessionSnapshot struct {
 	branch           string
 	reviewRound      int
 	ignorePatterns   []string
+	languages        config.LanguageRules
 	commentCounts    map[string]int
 	unresolvedCounts map[string]int
 	totalUnresolved  int
-	lazyFiles        map[string]*FileEntry
+	lazyFiles        map[string]lazyStub
 	reviewComments   []Comment
 	focus            Focus
 	lastRangeFocus   *Focus
+	vcsName          string
+	sessionKey       string
+	story            *Story
+	generatedRules   []vcs.GeneratedRule
+	// commentedFiles lists files with comments visible in the current focus,
+	// so scope "all" can keep them as orphaned rows when they drop out of
+	// the diff (the same rows GetSessionInfo shows).
+	commentedFiles []SessionFileInfo
+	// removedFiles is the part of commentedFiles that has left the review
+	// (the file is in no diff), so the working-tree scopes keep them as rows too.
+	removedFiles []SessionFileInfo
 }
 
 func (s *Session) snapshotForScoped() scopedSessionSnapshot {
@@ -774,8 +1152,9 @@ func (s *Session) snapshotForScoped() scopedSessionSnapshot {
 
 	commentCounts := make(map[string]int, len(s.Files))
 	unresolvedCounts := make(map[string]int, len(s.Files))
-	lazyFiles := make(map[string]*FileEntry, len(s.Files))
+	lazyFiles := make(map[string]lazyStub, len(s.Files))
 	totalUnresolved := 0
+	var commentedFiles, removedFiles []SessionFileInfo
 	for _, f := range s.Files {
 		commentCounts[f.Path] = countVisibleComments(f.Comments, s.Focus)
 		for _, c := range f.Comments {
@@ -785,7 +1164,23 @@ func (s *Session) snapshotForScoped() scopedSessionSnapshot {
 			}
 		}
 		if f.Lazy {
-			lazyFiles[f.Path] = f
+			lazyFiles[f.Path] = lazyStub{additions: f.LazyAdditions, deletions: f.LazyDeletions, hash: f.ListedHash}
+		}
+		if n := commentCounts[f.Path]; n > 0 {
+			row := SessionFileInfo{
+				Path:         f.Path,
+				OldPath:      f.OldPath,
+				Status:       f.Status,
+				FileType:     f.FileType,
+				Lang:         s.languages.Lang(f.Path),
+				CommentCount: n,
+				Orphaned:     true,
+				Generated:    f.Generated,
+			}
+			commentedFiles = append(commentedFiles, row)
+			if f.Orphaned {
+				removedFiles = append(removedFiles, row)
+			}
 		}
 	}
 	rc := make([]Comment, 0, len(s.reviewComments))
@@ -799,6 +1194,10 @@ func (s *Session) snapshotForScoped() scopedSessionSnapshot {
 		}
 		rc = append(rc, c)
 	}
+	var vcsName string
+	if s.VCS != nil {
+		vcsName = s.VCS.Name()
+	}
 
 	return scopedSessionSnapshot{
 		vc:               s.VCS,
@@ -809,6 +1208,7 @@ func (s *Session) snapshotForScoped() scopedSessionSnapshot {
 		branch:           s.Branch,
 		reviewRound:      s.ReviewRound,
 		ignorePatterns:   s.IgnorePatterns,
+		languages:        s.languages,
 		commentCounts:    commentCounts,
 		unresolvedCounts: unresolvedCounts,
 		totalUnresolved:  totalUnresolved,
@@ -816,6 +1216,12 @@ func (s *Session) snapshotForScoped() scopedSessionSnapshot {
 		reviewComments:   rc,
 		focus:            s.Focus,
 		lastRangeFocus:   s.LastRangeFocus,
+		vcsName:          vcsName,
+		sessionKey:       s.SessionKey,
+		story:            s.story,
+		generatedRules:   s.generatedRules,
+		commentedFiles:   commentedFiles,
+		removedFiles:     removedFiles,
 	}
 }
 
@@ -873,7 +1279,13 @@ func scopedHunks(fc vcs.FileChange, scope, commit, baseRef, repoRoot string, v v
 		}
 		return nil
 	}
-	if fc.Status == "renamed" && fc.OldPath != "" && (scope == "" || scope == "all" || scope == "branch") {
+	// "all" is base vs working tree, the diff the cached session holds, so it
+	// uses the same helper. VCS backends without staging (jj, Sapling) only
+	// know "branch" in FileDiffScoped.
+	if scope == "all" && fc.Status == "deleted" {
+		return nil // as the cached session: no hunks, the UI shows a placeholder
+	}
+	if scope == "all" || (fc.Status == "renamed" && fc.OldPath != "" && (scope == "" || scope == "branch")) {
 		h, err := diffHunksForFile(fc.Path, fc.OldPath, fc.Status, baseRef, repoRoot, ignoreWhitespace, v)
 		if err == nil {
 			return h
@@ -897,6 +1309,9 @@ func changesForScopeSelection(v vcs.VCS, repoRoot, baseRef, scope, commit string
 	if commit != "" {
 		return v.ChangedFilesForCommit(commit, repoRoot)
 	}
+	if scope == "all" {
+		return changedFilesForSession(v, baseRef, repoRoot)
+	}
 	return v.ChangedFilesScoped(scope, baseRef)
 }
 
@@ -915,11 +1330,16 @@ func countHunkStats(hunks []vcs.DiffHunk) (additions, deletions int) {
 }
 
 // GetSessionInfoScoped returns session metadata filtered to a specific diff scope.
-// When scope is "" or in file mode (scopes only apply to git), delegates to GetSessionInfo.
-// All other scopes (including "all") run fresh git queries to pick up files added after startup.
+// When scope is "", in file/plan mode (scopes only apply to git), or under
+// range focus, delegates to GetSessionInfo (the round snapshot).
+// All other scopes (including "all") run fresh git queries to pick up work
+// done after the round started. "all" also keeps commented files that left the
+// diff as orphaned rows, as GetSessionInfo does. The other working-tree scopes
+// (branch, staged, unstaged) keep only those that left the review entirely:
+// such a file is in no diff, so no scope would otherwise show its comments.
 // When commit is non-empty, files and diffs are scoped to that single commit.
 func (s *Session) GetSessionInfoScoped(scope, commit string) SessionInfo {
-	if commit == "" && (scope == "" || scope == "all" || s.Mode == "files" || s.Mode == "plan") {
+	if commit == "" && (scope == "" || s.Mode == "files" || s.Mode == "plan") {
 		return s.GetSessionInfo()
 	}
 
@@ -935,56 +1355,186 @@ func (s *Session) GetSessionInfoScoped(scope, commit string) SessionInfo {
 		return s.GetSessionInfo()
 	}
 
+	liveAll := scope == "all" && commit == ""
+	if commit == "" {
+		// Working-tree scopes show live content; make the session's content
+		// (what comments anchor to) match it before reading comment counts.
+		s.SyncWorkingTree()
+	}
 	snap := s.snapshotForScoped()
 
-	info := SessionInfo{
+	info := snap.sessionInfo()
+	if snap.vc == nil {
+		return info
+	}
+
+	var changes []vcs.FileChange
+	var err error
+	if liveAll {
+		// Already filtered for ignore patterns and binary files.
+		changes, err = s.liveAllChanges(snap.vc, snap.baseRef, snap.repoRoot, snap.ignorePatterns)
+	} else {
+		changes, err = changesForScopeSelection(snap.vc, snap.repoRoot, snap.baseRef, scope, commit)
+		changes = filterBinary(config.FilterIgnored(changes, snap.ignorePatterns))
+	}
+	if err != nil {
+		return info
+	}
+
+	info.Files = snap.scopedFileInfos(changes, scope, commit)
+	if liveAll {
+		info.Files = appendOrphanedCommentedFiles(info.Files, snap.commentedFiles)
+	} else if commit == "" {
+		// A file that left the review is in no diff, so without its row
+		// its comments could not be seen or resolved here.
+		info.Files = appendOrphanedCommentedFiles(info.Files, snap.removedFiles)
+	}
+
+	info.HiddenUnresolved = snap.hiddenUnresolved(info.Files)
+	return info
+}
+
+// sessionInfo returns the session metadata of a scoped response, without files.
+func (snap *scopedSessionSnapshot) sessionInfo() SessionInfo {
+	return SessionInfo{
 		Mode:            snap.mode,
+		VCSName:         snap.vcsName,
 		Branch:          snap.branch,
 		BaseRef:         snap.baseRef,
 		BaseBranchName:  snap.baseBranchName,
 		ReviewRound:     snap.reviewRound,
 		AvailableScopes: availableScopes(snap.baseRef, snap.vc),
 		ReviewComments:  snap.reviewComments,
+		Cwd:             snap.repoRoot,
+		RepoName:        RepoNameFor(snap.mode, snap.repoRoot),
+		SessionKey:      snap.sessionKey,
 		Focus:           snap.focus,
 		LastRangeFocus:  snap.lastRangeFocus,
+		Story:           snap.story,
 	}
+}
 
-	if snap.vc == nil {
-		return info
-	}
+// lazyStub is the listing data of a lazy file, copied under the session lock
+// so scoped listings never read a FileEntry that a refresh may rewrite.
+type lazyStub struct {
+	additions, deletions int
+	hash                 string
+}
 
-	changes, err := changesForScopeSelection(snap.vc, snap.repoRoot, snap.baseRef, scope, commit)
-	if err != nil || len(changes) == 0 {
-		return info
-	}
-
-	changes = config.FilterIgnored(changes, snap.ignorePatterns)
-	changes = filterBinary(changes)
-
-	for _, fc := range changes {
+// scopedFileInfos builds the file rows for changes.
+func (snap *scopedSessionSnapshot) scopedFileInfos(changes []vcs.FileChange, scope, commit string) []SessionFileInfo {
+	counter := snap.newScopedLineCounter(changes, scope, commit)
+	files := make([]SessionFileInfo, 0, len(changes))
+	for i, fc := range changes {
 		fi := SessionFileInfo{
 			Path:         fc.Path,
 			OldPath:      fc.OldPath,
 			Status:       fc.Status,
-			FileType:     detectFileType(fc.Path),
+			FileType:     detectFileType(snap.languages, fc.Path),
+			Lang:         snap.languages.Lang(fc.Path),
 			CommentCount: snap.commentCounts[fc.Path],
+			Generated:    vcs.IsGenerated(fc.Path, snap.generatedRules),
 		}
-
-		if lf, ok := snap.lazyFiles[fc.Path]; ok {
-			fi.Lazy = true
-			fi.Additions = lf.LazyAdditions
-			fi.Deletions = lf.LazyDeletions
-			info.Files = append(info.Files, fi)
-			continue
-		}
-
-		hunks := scopedHunks(fc, scope, commit, snap.baseRef, snap.repoRoot, snap.vc, false)
-		fi.Additions, fi.Deletions = countHunkStats(hunks)
-		info.Files = append(info.Files, fi)
+		fi.Lazy, fi.Additions, fi.Deletions, fi.FileHash = counter.count(i, fc)
+		files = append(files, fi)
 	}
+	return files
+}
 
-	info.HiddenUnresolved = snap.hiddenUnresolved(info.Files)
-	return info
+// scopedLineCounter gives the +/- counts of a scoped file list. Scope "all"
+// takes every file's counts from one numstat run instead of a diff per
+// file, and applies the startup lazy threshold. Other scopes reuse the
+// session's lazy entries and count the hunks of the rest.
+type scopedLineCounter struct {
+	snap          *scopedSessionSnapshot
+	scope, commit string
+	liveAll       bool
+	lazyAll       bool
+	numstats      map[string]vcs.NumstatEntry
+	haveNumstats  bool
+}
+
+func (snap *scopedSessionSnapshot) newScopedLineCounter(changes []vcs.FileChange, scope, commit string) scopedLineCounter {
+	c := scopedLineCounter{snap: snap, scope: scope, commit: commit}
+	c.liveAll = scope == "all" && commit == ""
+	c.lazyAll = c.liveAll && len(changes) > lazyFileThreshold
+	if c.liveAll && snap.baseRef != "" {
+		ns, err := snap.vc.DiffNumstat(snap.baseRef, snap.repoRoot)
+		c.numstats, c.haveNumstats = ns, err == nil
+	}
+	return c
+}
+
+// count returns whether the file at index i is lazy, its +/- counts, and for a
+// lazy file its working-tree hash.
+func (c scopedLineCounter) count(i int, fc vcs.FileChange) (lazy bool, additions, deletions int, hash string) {
+	lazy = c.lazyAll && i >= lazyFileThreshold
+	if c.liveAll && (c.haveNumstats || lazy) {
+		if additions, deletions, hash, ok := c.numstatCounts(fc, lazy); ok {
+			return lazy, additions, deletions, hash
+		}
+	}
+	lf, sessionLazy := c.snap.lazyFiles[fc.Path]
+	if sessionLazy && !c.liveAll && c.commit == "" {
+		return true, lf.additions, lf.deletions, lf.hash
+	}
+	hunks := scopedHunks(fc, c.scope, c.commit, c.snap.baseRef, c.snap.repoRoot, c.snap.vc, false)
+	additions, deletions = countHunkStats(hunks)
+	// A session-lazy file stays lazy under a commit pin so the page still
+	// loads it on demand, but its counts are the commit's, not the branch's
+	// (#1202). It has no hash: the stub's is the working tree's.
+	return sessionLazy && c.commit != "", additions, deletions, ""
+}
+
+// numstatCounts returns fc's +/- counts from the numstat run, counting lines
+// on disk for a new file numstat does not list. A deleted file that is not
+// lazy shows no counts, as scope "all" shows no hunks for it. ok is false
+// for a file that is not lazy and that numstat does not list, such as a
+// rename git did not detect or a backend whose stat output names it
+// differently; the caller then counts its hunks.
+//
+// Only a lazy file needs a hash, and the session's lazy stub already carries
+// one: SyncWorkingTree re-hashed it just before the listing. The file is read
+// from disk only when numstat does not list it or the stub has no hash.
+func (c scopedLineCounter) numstatCounts(fc vcs.FileChange, lazy bool) (additions, deletions int, hash string, ok bool) {
+	if !lazy && fc.Status == "deleted" {
+		return 0, 0, "", true
+	}
+	ns, listed := c.numstats[fc.Path]
+	if listed && !lazy {
+		return ns.Additions, ns.Deletions, "", true
+	}
+	if listed {
+		if h := c.snap.lazyFiles[fc.Path].hash; h != "" {
+			return ns.Additions, ns.Deletions, h, true
+		}
+	}
+	isNew := fc.Status == "untracked" || fc.Status == "added"
+	if !lazy && !isNew {
+		return 0, 0, "", false
+	}
+	fe := &FileEntry{AbsPath: filepath.Join(c.snap.repoRoot, fc.Path)}
+	populateLazyFile(fe, fc, c.numstats, true)
+	if lazy {
+		hash = fe.ListedHash
+	}
+	return fe.LazyAdditions, fe.LazyDeletions, hash, true
+}
+
+// appendOrphanedCommentedFiles adds an orphaned row for each commented file
+// that is no longer in files, so its comments stay reachable after the work
+// is reverted (the same rows GetSessionInfo shows).
+func appendOrphanedCommentedFiles(files, commented []SessionFileInfo) []SessionFileInfo {
+	listed := make(map[string]bool, len(files))
+	for _, fi := range files {
+		listed[fi.Path] = true
+	}
+	for _, cf := range commented {
+		if !listed[cf.Path] {
+			files = append(files, cf)
+		}
+	}
+	return files
 }
 
 // hiddenUnresolved returns the count of unresolved comments that exist outside
@@ -1069,12 +1619,16 @@ func (s *Session) loadScopedFileState(path, scope, commit string) (status, conte
 }
 
 func computeScopedDiffHunks(path, scope, commit, status, oldPath, content, baseRef, repoRoot string, v vcs.VCS, ignoreWhitespace bool) []vcs.DiffHunk {
-	// Pure content-based diffs don't need VCS.
-	if status == "untracked" && (scope == "unstaged" || scope == "all" || scope == "") {
-		return vcs.FileDiffUnifiedNewFile(content)
-	}
-	if status == "added" && addedFileRendersWhole(scope) {
-		return vcs.FileDiffUnifiedNewFile(content)
+	// Pure content-based diffs don't need VCS. They render the working-tree
+	// content, so they never apply to a commit pin: a file added in a pinned
+	// commit must show that commit's version, not HEAD's.
+	if commit == "" {
+		if status == "untracked" && (scope == "unstaged" || scope == "all" || scope == "") {
+			return vcs.FileDiffUnifiedNewFile(content)
+		}
+		if status == "added" && addedFileRendersWhole(scope) {
+			return vcs.FileDiffUnifiedNewFile(content)
+		}
 	}
 	return scopedHunks(vcs.FileChange{Path: path, OldPath: oldPath, Status: status}, scope, commit, baseRef, repoRoot, v, ignoreWhitespace)
 }
@@ -1104,6 +1658,103 @@ func scopedDiffContents(path, scope, repoRoot, worktreeContent string, v vcs.VCS
 	return previousContent, content, true
 }
 
+// liveAllFileDiff returns the scope "all" diff (base vs working tree) for path,
+// read fresh from git and disk instead of the round snapshot. The response has
+// the same shape as GetFileDiffSnapshot's, plus the current content and its
+// hash, so the diff and the text it is drawn on come from the same moment.
+// A path that is in the session but no longer differs from base gets no hunks.
+func (s *Session) liveAllFileDiff(path string, ignoreWhitespace bool) (map[string]any, bool) {
+	s.SyncWorkingTree(path)
+
+	s.mu.RLock()
+	f := s.fileByPathLocked(path)
+	repoRoot := s.RepoRoot
+	baseRef := s.BaseRef
+	vc := s.VCS
+	focus := s.Focus
+	ignorePatterns := s.IgnorePatterns
+	s.mu.RUnlock()
+	if vc == nil || repoRoot == "" {
+		return s.GetFileDiffSnapshot(path, ignoreWhitespace)
+	}
+
+	changes, err := s.liveAllChanges(vc, baseRef, repoRoot, ignorePatterns)
+	if err != nil {
+		return s.GetFileDiffSnapshot(path, ignoreWhitespace)
+	}
+	fc, found := findChange(changes, path)
+	// Only read paths the file list or the session knows about.
+	if !found && f == nil {
+		return nil, false
+	}
+
+	content, hash := s.liveFileContent(path, f, fc, repoRoot)
+	result := map[string]any{"content": content, "file_hash": hash, "hunks": []vcs.DiffHunk{}}
+	if !found {
+		return result, true
+	}
+	if hunks := liveAllHunks(fc, content, baseRef, repoRoot, ignoreWhitespace, vc); hunks != nil {
+		result["hunks"] = hunks
+	}
+	if detectFileType(s.languages, path) != "code" {
+		result["previous_content"] = gitBaseContentForMarkdown(s, focus, fc.Path, fc.OldPath, fc.Status, baseRef, repoRoot, vc)
+	}
+	return result, true
+}
+
+func findChange(changes []vcs.FileChange, path string) (vcs.FileChange, bool) {
+	for _, c := range changes {
+		if c.Path == path {
+			return c, true
+		}
+	}
+	return vcs.FileChange{}, false
+}
+
+// liveFileContent returns the working-tree content for a scope "all" diff.
+// Session files serve the synced session content, so the text matches the
+// lines comments anchor to; other files are read from disk. Deleted files
+// have no content.
+func (s *Session) liveFileContent(path string, f *FileEntry, fc vcs.FileChange, repoRoot string) (content, hash string) {
+	if fc.Status == "deleted" {
+		return "", ""
+	}
+	if f != nil {
+		// Orphaned and deleted entries have no content; a file that came back
+		// is read from disk below.
+		s.mu.RLock()
+		live := !f.Orphaned && f.AbsPath != "" && f.Status != "deleted"
+		s.mu.RUnlock()
+		if live && s.ensureFileLoaded(f) == nil {
+			s.mu.RLock()
+			defer s.mu.RUnlock()
+			return f.Content, f.FileHash
+		}
+	}
+	data, err := os.ReadFile(filepath.Join(repoRoot, path))
+	if err != nil {
+		return "", ""
+	}
+	return string(data), fileHash(data)
+}
+
+// liveAllHunks diffs one file base vs working tree, the way the session's
+// cached hunks are built (populateEagerFile): a deleted file has none, so the
+// UI shows its placeholder. Returns nil when the diff fails.
+func liveAllHunks(fc vcs.FileChange, content, baseRef, repoRoot string, ignoreWhitespace bool, vc vcs.VCS) []vcs.DiffHunk {
+	if fc.Status == "deleted" {
+		return nil
+	}
+	if fc.Status == "untracked" || fc.Status == "added" {
+		return vcs.FileDiffUnifiedNewFile(content)
+	}
+	hunks, err := diffHunksForFile(fc.Path, fc.OldPath, fc.Status, baseRef, repoRoot, ignoreWhitespace, vc)
+	if err != nil {
+		return nil
+	}
+	return hunks
+}
+
 // GetFileDiffSnapshotScoped returns diff data for a file filtered by scope.
 // When scope is "" or in file mode (scopes only apply to git), delegates to GetFileDiffSnapshot.
 // When commit is non-empty, returns the diff for that single commit.
@@ -1112,8 +1763,11 @@ func (s *Session) GetFileDiffSnapshotScoped(path, scope, commit string, ignoreWh
 	s.mu.RLock()
 	inRange := s.Focus.Kind == FocusRange
 	s.mu.RUnlock()
-	if commit == "" && (scope == "" || scope == "all" || s.Mode == "files" || s.Mode == "plan" || inRange) {
+	if commit == "" && (scope == "" || s.Mode == "files" || s.Mode == "plan" || inRange) {
 		return s.GetFileDiffSnapshot(path, ignoreWhitespace)
+	}
+	if commit == "" && scope == "all" {
+		return s.liveAllFileDiff(path, ignoreWhitespace)
 	}
 
 	status, content, oldPath, baseRef, repoRoot := s.loadScopedFileState(path, scope, commit)
@@ -1132,6 +1786,34 @@ func (s *Session) GetFileDiffSnapshotScoped(path, scope, commit string, ignoreWh
 			result["previous_content"] = previousContent
 			result["content"] = scopedContent
 		}
+	} else if previousContent, commitContent, ok := commitDiffContents(path, oldPath, commit, repoRoot, vc); ok {
+		result["previous_content"] = previousContent
+		result["content"] = commitContent
 	}
 	return result, true
+}
+
+// commitDiffContents returns the old- and new-side content for a commit pin,
+// so the page draws the hunks on the file as it was in that commit rather
+// than on the working tree. ok is false for the virtual working-tree commit,
+// whose new side is the working tree. The old side of a single commit is its
+// first parent, which only Git addresses as sha^; other backends leave it
+// empty (it only feeds the rendered markdown diff).
+func commitDiffContents(path, oldPath, commit, repoRoot string, v vcs.VCS) (previousContent, content string, ok bool) {
+	if v == nil || commit == virtualWorkingTreeCommitSHA {
+		return "", "", false
+	}
+	if oldPath == "" {
+		oldPath = path
+	}
+	if base, head, rangeOK := vcs.SplitCommitRange(commit); rangeOK {
+		previousContent, _ = v.FileContentAtRef(oldPath, base, repoRoot)
+		content, _ = v.FileContentAtRef(path, head, repoRoot)
+		return previousContent, content, true
+	}
+	if v.Name() == "git" {
+		previousContent, _ = v.FileContentAtRef(oldPath, commit+"^", repoRoot)
+	}
+	content, _ = v.FileContentAtRef(path, commit, repoRoot)
+	return previousContent, content, true
 }

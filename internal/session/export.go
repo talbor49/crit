@@ -72,7 +72,7 @@ func LookupPlanSlug(sessionID string) (string, bool) {
 	return lookupPlanSlug(sessionID)
 }
 
-func SavePlanSlug(sessionID, slug string) error {
+func SavePlanSlug(sessionID, slug string) (string, error) {
 	return savePlanSlug(sessionID, slug)
 }
 
@@ -126,6 +126,6 @@ func (s *Session) QuiesceForTest() {
 	}
 	s.writeGen++
 	s.mu.Unlock()
-	s.writeMu.Lock()   // wait for any in-flight writeCritJSON
+	s.writeMu.Lock()   // wait for any in-flight review file write
 	s.writeMu.Unlock() //nolint:staticcheck // intentional barrier
 }

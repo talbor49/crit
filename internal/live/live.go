@@ -9,10 +9,8 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"os/signal"
 	"regexp"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/tomasz-tomczyk/crit/internal/browser"
@@ -66,7 +64,7 @@ var smokeClient = &http.Client{Timeout: 10 * time.Second}
 var (
 	startLiveDaemon                = daemon.StartDaemon
 	runLiveClient                  = daemon.RunReviewClient
-	installLiveDaemonSignalHandler = installDaemonSignalHandler
+	installLiveDaemonSignalHandler = daemon.StopOnSignal
 	openLiveBrowser                = browser.OpenBrowserWithCommand
 	launchLiveBrowser              = func(url, openCmd string) {
 		go openLiveBrowser(url, openCmd)
@@ -169,7 +167,7 @@ func connectToLiveDaemon(key string, noOpen bool, openCmd string, quiet bool) bo
 }
 
 type liveCLIFlags struct {
-	port                        int
+	port                        config.PortRange
 	host                        string
 	publicURL                   string
 	allowUnauthenticatedNetwork bool
@@ -183,8 +181,9 @@ type liveCLIFlags struct {
 
 func parseLiveCLIFlags(args []string) liveCLIFlags {
 	fs := flag.NewFlagSet("live", flag.ExitOnError)
-	port := fs.Int("port", 0, "Port to listen on")
-	fs.IntVar(port, "p", 0, "Port (shorthand)")
+	var port config.PortRange
+	fs.Var(&port, "port", "Port or port range (first-last) to listen on")
+	fs.Var(&port, "p", "Port or port range (shorthand)")
 	host := fs.String("host", "", "Host to listen on")
 	publicURL := fs.String("public-url", "", "Advertised base URL (overrides CRIT_PUBLIC_URL)")
 	allowUnauthNet := fs.Bool(config.AllowUnauthenticatedNetworkFlag, false, "Allow non-loopback listen or public_url without authentication")
@@ -223,7 +222,7 @@ func parseLiveCLIFlags(args []string) liveCLIFlags {
 	u.RawQuery = ""
 	u.Fragment = ""
 	return liveCLIFlags{
-		port:                        *port,
+		port:                        port,
 		host:                        *host,
 		publicURL:                   *publicURL,
 		allowUnauthenticatedNetwork: *allowUnauthNet,
@@ -260,10 +259,15 @@ func RunLive(args []string) {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 		os.Exit(1)
 	}
-	cfg := config.LoadConfig(cwd)
+	cfg := config.LoadProjectConfig(cwd)
 	key := daemon.LiveSessionKey(cwd, f.origin)
 	noOpenResolved := f.noOpen || cfg.NoOpen
 	quiet := f.quiet || cfg.Quiet
+	if err := checkLiveCookiesExposure(config.ResolveHost(f.host, cfg.Host), config.ResolvePublicURL(f.publicURL, cfg), f, cfg); err != nil {
+		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		os.Exit(1)
+	}
+
 	if connectToLiveDaemon(key, noOpenResolved, cfg.OpenCmd, quiet) {
 		return
 	}
@@ -292,7 +296,7 @@ func RunLive(args []string) {
 		fmt.Fprintf(os.Stderr, "[crit] open %s/live\n", entry.BaseURL())
 	}
 
-	installLiveDaemonSignalHandler(entry.PID)
+	installLiveDaemonSignalHandler(entry, daemon.TerminationSignals()...)
 
 	runLiveClient(entry, key, quiet)
 }
@@ -312,17 +316,4 @@ func checkLiveSmoke(origin, cookies string) {
 	for _, n := range result.frameworkNotes {
 		fmt.Fprintf(os.Stderr, "[crit] note: %s\n", n)
 	}
-}
-
-func installDaemonSignalHandler(pid int) {
-	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-	go func() {
-		<-sigCh
-		proc, err := os.FindProcess(pid)
-		if err == nil {
-			_ = daemon.TerminateProcess(proc)
-		}
-		os.Exit(0)
-	}()
 }

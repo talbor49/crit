@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/tomasz-tomczyk/crit/internal/config"
 	"github.com/tomasz-tomczyk/crit/internal/daemon"
 	"github.com/tomasz-tomczyk/crit/internal/focus"
 )
@@ -272,7 +273,7 @@ func TestCommentCLIGuard_LiveReview(t *testing.T) {
 	if err := saveCritJSON(critPath, cj); err != nil {
 		t.Fatalf("saveCritJSON: %v", err)
 	}
-	err := checkCommentCLIAllowed(critPath)
+	err := checkCommentCLIAllowed(critPath, "crit comment <path>:<line>")
 	if err == nil {
 		t.Fatal("expected error for live review")
 	}
@@ -288,7 +289,7 @@ func TestCommentCLIGuard_CodeReview_Allowed(t *testing.T) {
 	if err := saveCritJSON(critPath, cj); err != nil {
 		t.Fatalf("saveCritJSON: %v", err)
 	}
-	if err := checkCommentCLIAllowed(critPath); err != nil {
+	if err := checkCommentCLIAllowed(critPath, "crit comment <path>:<line>"); err != nil {
 		t.Errorf("code review should allow crit comment: %v", err)
 	}
 }
@@ -371,6 +372,46 @@ func TestMergeGHComments_LivePinNotDeduped(t *testing.T) {
 	}
 }
 
+func TestParseLiveCLIFlags_Port(t *testing.T) {
+	rng := config.PortRange{First: 47800, Last: 47819}
+	tests := []struct {
+		args []string
+		want config.PortRange
+	}{
+		{args: []string{"--port", "47800-47819", "http://localhost:3000"}, want: rng},
+		{args: []string{"-p", "47800-47819", "http://localhost:3000"}, want: rng},
+		{args: []string{"-p", "4100", "http://localhost:3000"}, want: config.SinglePort(4100)},
+		{args: []string{"http://localhost:3000"}, want: config.PortRange{}},
+	}
+	for _, tt := range tests {
+		t.Run(strings.Join(tt.args, " "), func(t *testing.T) {
+			if got := parseLiveCLIFlags(tt.args).port; got != tt.want {
+				t.Fatalf("port = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestParseServerFlags_Port(t *testing.T) {
+	rng := config.PortRange{First: 47800, Last: 47819}
+	tests := []struct {
+		args []string
+		want config.PortRange
+	}{
+		{args: []string{"--port", "47800-47819", "plan.md"}, want: rng},
+		{args: []string{"-p", "47800-47819", "plan.md"}, want: rng},
+		{args: []string{"plan.md", "--port", "4100"}, want: config.SinglePort(4100)},
+		{args: []string{"plan.md"}, want: config.PortRange{}},
+	}
+	for _, tt := range tests {
+		t.Run(strings.Join(tt.args, " "), func(t *testing.T) {
+			if got := parseServerFlags(tt.args).port; got != tt.want {
+				t.Fatalf("port = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestParseServerFlags_LiveOrigin(t *testing.T) {
 	f := parseServerFlags([]string{"--live-origin", "http://localhost:3000"})
 	if f.liveOrigin != "http://localhost:3000" {
@@ -393,7 +434,7 @@ func TestParseServerFlags_LiveCookie(t *testing.T) {
 }
 
 func TestCreateLiveSession_EmptyOriginIsFatal(t *testing.T) {
-	_, err := createLiveSession(&serverConfig{liveOrigin: ""})
+	_, err := createLiveSession(t, &serverConfig{liveOrigin: ""})
 	if err == nil {
 		t.Fatal("createLiveSession with empty origin must error")
 	}
@@ -425,7 +466,7 @@ func TestParseLiveCLIFlags(t *testing.T) {
 	if f.origin != "https://example.com/app" {
 		t.Fatalf("origin = %q", f.origin)
 	}
-	if f.port != 8080 || f.host != "0.0.0.0" || f.publicURL != "https://mymac.ts.net" || !f.noOpen || !f.quiet {
+	if f.port != config.SinglePort(8080) || f.host != "0.0.0.0" || f.publicURL != "https://mymac.ts.net" || !f.noOpen || !f.quiet {
 		t.Fatalf("flags = %+v", f)
 	}
 	if f.cookieFile != "/tmp/jar.txt" || f.cdpURL != "http://127.0.0.1:9222" {
@@ -437,8 +478,8 @@ func TestParseLiveCLIFlags(t *testing.T) {
 }
 
 func TestBuildLiveDaemonArgs(t *testing.T) {
-	f := liveCLIFlags{port: 9000, host: "127.0.0.1", publicURL: "https://mymac.ts.net", quiet: true}
-	cfg := Config{Port: 3000, Quiet: false, PublicURL: "https://ignored.example.com"}
+	f := liveCLIFlags{port: config.SinglePort(9000), host: "127.0.0.1", publicURL: "https://mymac.ts.net", quiet: true}
+	cfg := Config{Port: config.SinglePort(3000), Quiet: false, PublicURL: "https://ignored.example.com"}
 
 	withCookie := buildLiveDaemonArgs("http://localhost:3000/dashboard", "sess=abc", f, cfg, true)
 	if !containsArgPair(withCookie, "--live-origin", "http://localhost:3000/dashboard") {
@@ -488,7 +529,7 @@ func TestRunLive_ColdStartBrowserOwnership(t *testing.T) {
 	})
 
 	home := t.TempDir()
-	t.Setenv("HOME", home)
+	setHome(t, home)
 	t.Chdir(t.TempDir())
 
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -526,8 +567,10 @@ func TestRunLive_ColdStartBrowserOwnership(t *testing.T) {
 				return false
 			}
 			signalHandlerInstalled := false
-			installLiveDaemonSignalHandler = func(int) {
+			var gotSignals []os.Signal
+			installLiveDaemonSignalHandler = func(_ daemon.SessionEntry, sigs ...os.Signal) {
 				signalHandlerInstalled = true
+				gotSignals = sigs
 			}
 			browserOpenCalls := 0
 			launchLiveBrowser = func(string, string) {
@@ -538,6 +581,9 @@ func TestRunLive_ColdStartBrowserOwnership(t *testing.T) {
 
 			if !signalHandlerInstalled {
 				t.Fatal("daemon signal handler was not installed")
+			}
+			if !reflect.DeepEqual(gotSignals, daemon.TerminationSignals()) {
+				t.Fatalf("signals = %v, want %v", gotSignals, daemon.TerminationSignals())
 			}
 			if !clientRan {
 				t.Fatal("review client did not run")
@@ -560,7 +606,7 @@ func TestConnectToLiveDaemon_LaunchesBrowserWhenNoneAttached(t *testing.T) {
 		openLiveBrowser = originalOpenBrowser
 	})
 
-	t.Setenv("HOME", t.TempDir())
+	setHome(t, t.TempDir())
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"status": "ok", "browser_clients": false})
 	}))
@@ -623,7 +669,7 @@ func TestConnectToLiveDaemon_RespectsNoOpen(t *testing.T) {
 		launchLiveBrowser = originalLaunchBrowser
 	})
 
-	t.Setenv("HOME", t.TempDir())
+	setHome(t, t.TempDir())
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"status": "ok", "browser_clients": false})
 	}))
@@ -981,7 +1027,7 @@ func TestCreateLiveSession_FreshStartsOnRoundOne(t *testing.T) {
 		liveOrigin: "http://localhost:4000",
 		reviewPath: identity,
 	}
-	s, err := createLiveSession(sc)
+	s, err := createLiveSession(t, sc)
 	if err != nil {
 		t.Fatalf("createLiveSession: %v", err)
 	}
@@ -1018,7 +1064,7 @@ func TestCreateLiveSession_HonorsRoundWhenCommentsPresent(t *testing.T) {
 		liveOrigin: "http://localhost:4000",
 		reviewPath: identity,
 	}
-	s, err := createLiveSession(sc)
+	s, err := createLiveSession(t, sc)
 	if err != nil {
 		t.Fatalf("createLiveSession: %v", err)
 	}
@@ -1203,7 +1249,7 @@ func TestCreateLiveSession_FreshAwaitsFirstReview(t *testing.T) {
 		liveOrigin: "http://localhost:4000",
 		reviewPath: identity,
 	}
-	s, err := createLiveSession(sc)
+	s, err := createLiveSession(t, sc)
 	if err != nil {
 		t.Fatalf("createLiveSession: %v", err)
 	}
@@ -1228,7 +1274,7 @@ func TestLiveSession_FirstPinAfterBootShipsRound1(t *testing.T) {
 		liveOrigin: "http://localhost:4000",
 		reviewPath: identity,
 	}
-	sess, err := createLiveSession(sc)
+	sess, err := createLiveSession(t, sc)
 	if err != nil {
 		t.Fatalf("createLiveSession: %v", err)
 	}
@@ -1409,7 +1455,7 @@ func TestConnectToLiveDaemon_QuietSuppressesStatus(t *testing.T) {
 		launchLiveBrowser = originalLaunchBrowser
 	})
 
-	t.Setenv("HOME", t.TempDir())
+	setHome(t, t.TempDir())
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"status": "ok", "browser_clients": true})
 	}))

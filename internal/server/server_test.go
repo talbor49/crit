@@ -501,6 +501,50 @@ func TestPostFileComment(t *testing.T) {
 	}
 }
 
+func TestPostFileComment_RejectsStaleFileHash(t *testing.T) {
+	s, sess := newTestServer(t)
+	getFileHash := func() string {
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/file?path=test.md", nil))
+		var file struct {
+			Hash string `json:"file_hash"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &file); err != nil || file.Hash == "" {
+			t.Fatalf("GET file: status %d, body %s, error %v", w.Code, w.Body.String(), err)
+		}
+		return file.Hash
+	}
+	postComment := func(line int, hash string) *httptest.ResponseRecorder {
+		body := fmt.Sprintf(`{"start_line":%d,"end_line":%d,"body":"Fix this","file_hash":%q}`, line, line, hash)
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/file/comments?path=test.md", strings.NewReader(body)))
+		return w
+	}
+
+	oldHash := getFileHash()
+	if err := os.WriteFile(filepath.Join(sess.RepoRoot, "test.md"), []byte("preface\nline1\nline2\nline3\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	sess.RefreshFileContent()
+
+	w := postComment(2, oldHash)
+	if w.Code != http.StatusConflict {
+		t.Fatalf("stale POST: status %d, want 409, body %s", w.Code, w.Body.String())
+	}
+	if comments := sess.GetComments("test.md"); len(comments) != 0 {
+		t.Fatalf("stale POST persisted comments: %+v", comments)
+	}
+
+	w = postComment(3, getFileHash())
+	if w.Code != http.StatusCreated {
+		t.Fatalf("fresh POST: status %d, want 201, body %s", w.Code, w.Body.String())
+	}
+	comments := sess.GetComments("test.md")
+	if len(comments) != 1 || comments[0].Anchor != "line2" || comments[0].StartLine != 3 {
+		t.Fatalf("fresh POST persisted wrong anchor: %+v", comments)
+	}
+}
+
 // TestPostFileComment_NormalizesSide verifies that GitHub-style "RIGHT"/"LEFT"
 // side values on the wire are normalized to crit's internal representation
 // ("" for new, "old" for deletion). Without this normalization the frontend's
@@ -4831,5 +4875,98 @@ func TestThemesPage_ServedWithoutSession(t *testing.T) {
 	}
 	if !strings.Contains(w.Body.String(), "crit-theme-preview.js") {
 		t.Errorf("GET /themes did not serve the theme preview page")
+	}
+}
+
+// Plan reviews started by the plan hook continue when the agent submits the
+// plan again, not by running `crit plan --name`, which blocks in plan mode.
+func TestReviewCycle_PlanHookNextRound(t *testing.T) {
+	tests := []struct {
+		name     string
+		query    string
+		wantNext string
+		want     string
+		notWant  string
+	}{
+		{"manual crit plan", "", "crit plan --name my-feature", "crit plan --name my-feature", "exit plan mode"},
+		{"plan mode hook", "?plan_hook=plan_mode", "", "exit plan mode again", "crit plan --name"},
+		{"codex hook", "?plan_hook=codex", "", "end your turn with the revised plan", "crit plan --name"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			s, session := newTestServer(t)
+			session.Mode = "plan"
+			session.PlanDir = "/tmp/plans/my-feature"
+			session.SetAwaitingFirstReview(true)
+			session.AddComment("test.md", 1, 1, "", "expand step 2", "", "", "")
+
+			done := make(chan *httptest.ResponseRecorder, 1)
+			go func() {
+				req := httptest.NewRequest("POST", "/api/review-cycle"+tc.query, nil)
+				w := httptest.NewRecorder()
+				s.ServeHTTP(w, req)
+				done <- w
+			}()
+
+			waitForSubscriberCount(t, session, 1)
+			finish := httptest.NewRecorder()
+			s.ServeHTTP(finish, httptest.NewRequest("POST", "/api/finish", nil))
+
+			check := func(who string, body []byte) {
+				t.Helper()
+				var resp map[string]any
+				if err := json.Unmarshal(body, &resp); err != nil {
+					t.Fatal(err)
+				}
+				if got, _ := resp["next_command"].(string); got != tc.wantNext {
+					t.Errorf("%s next_command = %q, want %q", who, got, tc.wantNext)
+				}
+				prompt, _ := resp["prompt"].(string)
+				if !strings.Contains(prompt, tc.want) {
+					t.Errorf("%s prompt missing %q:\n%s", who, tc.want, prompt)
+				}
+				if strings.Contains(prompt, tc.notWant) {
+					t.Errorf("%s prompt should not contain %q:\n%s", who, tc.notWant, prompt)
+				}
+				if !strings.Contains(prompt, "crit comment --plan my-feature --reply-to") {
+					t.Errorf("%s prompt should keep the reply instruction:\n%s", who, prompt)
+				}
+			}
+			// The browser shows the same prompt the waiting agent gets.
+			check("finish", finish.Body.Bytes())
+
+			select {
+			case w := <-done:
+				check("review-cycle", w.Body.Bytes())
+			case <-time.After(2 * time.Second):
+				t.Fatal("review-cycle did not return in time")
+			}
+			if got := session.PlanHook(); got != "" {
+				t.Errorf("PlanHook() = %q after review-cycle returned, want empty", got)
+			}
+		})
+	}
+}
+
+func TestPlanHookParam(t *testing.T) {
+	tests := []struct {
+		name  string
+		mode  string
+		query string
+		want  string
+	}{
+		{"plan mode hook", "plan", "?plan_hook=plan_mode", "plan_mode"},
+		{"codex hook", "plan", "?plan_hook=codex", "codex"},
+		{"no param", "plan", "", ""},
+		{"unknown value", "plan", "?plan_hook=gemini", ""},
+		{"not a plan session", "files", "?plan_hook=plan_mode", ""},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			r := httptest.NewRequest("POST", "/api/review-cycle"+tc.query, nil)
+			if got := planHookParam(r, &Session{Mode: tc.mode}); got != tc.want {
+				t.Errorf("planHookParam = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }

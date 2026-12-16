@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/tomasz-tomczyk/crit/internal/prompt"
+	"github.com/tomasz-tomczyk/crit/internal/userdirs"
 )
 
 func runInstall(args []string) {
@@ -60,11 +61,11 @@ func printInstallUsage() {
 	fmt.Fprintln(os.Stderr, "  story-prompts")
 	fmt.Fprintln(os.Stderr, "")
 	fmt.Fprintln(os.Stderr, "Install stock finish templates:")
-	fmt.Fprintln(os.Stderr, "  cd ~ && crit install prompts     # ~/.crit/prompts/")
+	fmt.Fprintln(os.Stderr, "  cd ~ && crit install prompts     # ~/.config/crit/prompts/ (legacy ~/.crit/prompts/)")
 	fmt.Fprintln(os.Stderr, "  crit install prompts             # .crit/prompts/ in cwd (from repo root)")
 	fmt.Fprintln(os.Stderr, "")
 	fmt.Fprintln(os.Stderr, "Install the stock on_story_generate template:")
-	fmt.Fprintln(os.Stderr, "  cd ~ && crit install story-prompts   # ~/.crit/prompts/")
+	fmt.Fprintln(os.Stderr, "  cd ~ && crit install story-prompts   # ~/.config/crit/prompts/ (legacy ~/.crit/prompts/)")
 	fmt.Fprintln(os.Stderr, "  crit install story-prompts           # .crit/prompts/ in cwd (from repo root)")
 }
 
@@ -104,7 +105,7 @@ func installPrompts(force bool) error {
 	}
 	dest := filepath.Join(cwd, ".crit", "prompts")
 	if isGlobalInstall(cwd, home) {
-		dest = filepath.Join(home, ".crit", "prompts")
+		dest = userdirs.PromptsDir(home)
 	}
 	fmt.Printf("Installing stock finish prompts to %s\n", dest)
 	return prompt.InstallPrompts(dest, force)
@@ -118,7 +119,7 @@ func installStoryPrompts(force bool) error {
 	}
 	dest := filepath.Join(cwd, ".crit", "prompts")
 	if isGlobalInstall(cwd, home) {
-		dest = filepath.Join(home, ".crit", "prompts")
+		dest = userdirs.PromptsDir(home)
 	}
 	fmt.Printf("Installing stock story prompt to %s\n", dest)
 	return prompt.InstallStoryPrompt(dest, force)
@@ -221,6 +222,20 @@ var integrationMap = map[string][]integration{
 		{source: "integrations/qwen/skills/crit/SKILL.md", dest: ".qwen/skills/crit/SKILL.md", hint: "Run /crit in Qwen Code to start a review loop"},
 		{source: "integrations/qwen/skills/crit-cli/SKILL.md", dest: ".qwen/skills/crit-cli/SKILL.md", hint: "The crit-cli skill is available to Qwen Code agents when needed"},
 		{source: "integrations/qwen/skills/crit-story/SKILL.md", dest: ".qwen/skills/crit-story/SKILL.md", hint: "Run /crit-story in Qwen Code to author a story and continue the review loop"},
+	},
+	"omo": {
+		// OMO discovers project skills in .omo/skills/ and global skills in
+		// ~/.omo/agent/skills/.
+		{source: "integrations/omo/skills/crit/SKILL.md", dest: ".omo/skills/crit/SKILL.md", globalDest: ".omo/agent/skills/crit/SKILL.md", globalDestKind: globalDestRelHome, hint: "Run /skill:crit in OMO to start a review loop"},
+		{source: "integrations/omo/skills/crit-cli/SKILL.md", dest: ".omo/skills/crit-cli/SKILL.md", globalDest: ".omo/agent/skills/crit-cli/SKILL.md", globalDestKind: globalDestRelHome, hint: "The crit-cli skill is available to OMO agents when needed"},
+		{source: "integrations/omo/skills/crit-story/SKILL.md", dest: ".omo/skills/crit-story/SKILL.md", globalDest: ".omo/agent/skills/crit-story/SKILL.md", globalDestKind: globalDestRelHome, hint: "Run /skill:crit-story in OMO to author a story and continue the review loop"},
+	},
+	"omp": {
+		// omp discovers project skills in .omp/skills/ and global skills in
+		// ~/.omp/agent/skills/.
+		{source: "integrations/omp/skills/crit/SKILL.md", dest: ".omp/skills/crit/SKILL.md", globalDest: ".omp/agent/skills/crit/SKILL.md", globalDestKind: globalDestRelHome, hint: "Run /skill:crit in omp to start a review loop"},
+		{source: "integrations/omp/skills/crit-cli/SKILL.md", dest: ".omp/skills/crit-cli/SKILL.md", globalDest: ".omp/agent/skills/crit-cli/SKILL.md", globalDestKind: globalDestRelHome, hint: "The crit-cli skill is available to omp agents when needed"},
+		{source: "integrations/omp/skills/crit-story/SKILL.md", dest: ".omp/skills/crit-story/SKILL.md", globalDest: ".omp/agent/skills/crit-story/SKILL.md", globalDestKind: globalDestRelHome, hint: "Run /skill:crit-story in omp to author a story and continue the review loop"},
 	},
 	"pi": {
 		// Pi auto-discovers skills in both .pi/skills/ (project-local) and

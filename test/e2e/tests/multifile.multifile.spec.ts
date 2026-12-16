@@ -1,6 +1,6 @@
 import { test, expect, type Page, type APIRequestContext } from '@playwright/test';
 import {
-  clearAllComments, loadPage, revealFile, fileItem, diffLine, openLineComment,
+  addComment, clearAllComments, loadPage, revealFile, fileItem, diffLine, openLineComment,
   reviewScroller, nextFrames,
 } from './helpers';
 
@@ -10,7 +10,7 @@ function planSection(page: Page) {
   return revealFile(page, 'plan.md');
 }
 
-function goSection(page: Page) {
+function mainGoSection(page: Page) {
   return revealFile(page, 'main.go');
 }
 
@@ -57,46 +57,42 @@ test.describe('Multi-File Mode — Loading', () => {
     await loadPage(page);
   });
 
-  test('shows all files including directory contents in file tree', async ({ page }) => {
-    // Should have 5 files: plan.md, main.go, handler.ex, lib/utils.ex, lib/config.ex
-    const treeFiles = page.locator('.tree-file');
-    await expect(treeFiles).toHaveCount(5);
-  });
-
-  test('file tree shows directory path for nested files', async ({ page }) => {
-    // lib/utils.ex and lib/config.ex should appear with their paths
+  test('file tree lists all files including directory contents, with nested names and count', async ({ page, request }) => {
+    // 12 files: plan.md, main.go, handler.ex, flow.mmd, seq.mmd, main.py.tmpl, greeting.gts, report.qmd, app.conf, flow.excalidraw, lib/utils.ex, lib/config.ex
+    await expect(page.locator('.tree-file')).toHaveCount(12);
+    // lib/utils.ex and lib/config.ex appear by name
     await expect(page.locator('.tree-file-name', { hasText: 'utils.ex' })).toBeVisible();
     await expect(page.locator('.tree-file-name', { hasText: 'config.ex' })).toBeVisible();
+    await expect(page.locator('#fileTreeStats')).toContainText('12');
+    // The session is a files-mode session.
+    const session = await (await request.get('/api/session')).json();
+    expect(session.mode).toBe('files');
   });
 
   test('displays all file sections', async ({ page }) => {
     await expect((await planSection(page)).locator('.document-wrapper')).toBeVisible();
-    await expect(diffLine(await goSection(page), 1)).toBeVisible();
+    await expect(diffLine(await mainGoSection(page), 1)).toBeVisible();
     await expect(diffLine(await exSection(page), 1)).toBeVisible();
     // Nested files too
     await expect(diffLine(await revealFile(page, 'lib/utils.ex'), 1)).toBeVisible();
     await expect(diffLine(await revealFile(page, 'lib/config.ex'), 1)).toBeVisible();
   });
 
-  test('session mode is "files"', async ({ request }) => {
-    const res = await request.get('/api/session');
-    const session = await res.json();
-    expect(session.mode).toBe('files');
-  });
-
-  test('stats show correct file count', async ({ page }) => {
-    const stats = page.locator('#fileTreeStats');
-    await expect(stats).toContainText('5');
-  });
-
   test('preserves CLI argument order (does not sort alphabetically)', async ({ page }) => {
-    // Fixture passes: plan.md main.go handler.ex lib/
+    // Fixture passes: plan.md main.go handler.ex flow.mmd seq.mmd main.py.tmpl greeting.gts report.qmd app.conf flow.excalidraw lib/
     // Expected order: CLI args in given order, then directory contents (walked alphabetically)
     await expect(page.locator('.pierre-file-header').first()).toBeVisible();
     expect(await listOrder(page)).toEqual([
       'plan.md',
       'main.go',
       'handler.ex',
+      'flow.mmd',
+      'seq.mmd',
+      'main.py.tmpl',
+      'greeting.gts',
+      'report.qmd',
+      'app.conf',
+      'flow.excalidraw',
       'lib/config.ex',
       'lib/utils.ex',
     ]);
@@ -110,12 +106,33 @@ test.describe('Multi-File Mode — Code File Rendering', () => {
   });
 
   test('Go file renders with syntax-highlighted code', async ({ page }) => {
-    const section = await goSection(page);
+    const section = await mainGoSection(page);
     // Code files in file mode render the whole file (no diff sides)
     await expect(diffLine(section, 1)).toContainText('package');
     await expect(section.locator('code[data-additions], code[data-deletions], code[data-unified]')).toHaveCount(0);
     // Shiki tokens carry per-theme colors as inline custom properties
     await expect(section.locator('code[data-code] [data-content] span[style*="--diffs-token"]').first()).toBeVisible();
+  });
+
+  test('template file is highlighted as the language under its suffix', async ({ page }) => {
+    const section = await revealFile(page, 'main.py.tmpl');
+    await expect(diffLine(section, 1)).toContainText('from app import agents');
+    // `.tmpl` alone is plain text; the `.py` before it gives Python tokens
+    await expect(section.locator('code[data-code] [data-content] span[style*="--diffs-token"]').first()).toBeVisible();
+  });
+
+  test('Ember .gts file highlights its TypeScript and its <template> block', async ({ page }) => {
+    const section = await revealFile(page, 'greeting.gts');
+    await expect(diffLine(section, 1)).toContainText('import Component');
+    // Distinct token colours in a line; a grammar missing from the bundle
+    // falls back to single-colour plain text.
+    const colours = (line: number) => diffLine(section, line).evaluate(el => new Set(
+      Array.from(el.querySelectorAll('span[style*="--diffs-token-light"]'))
+        .map(s => (s as HTMLElement).style.getPropertyValue('--diffs-token-light').trim())).size);
+    // export default class Greeting extends Component<Signature> {
+    await expect.poll(() => colours(6)).toBeGreaterThanOrEqual(3);
+    // <button type="button" {{on "click" this.greet}}>Hi {{@name}}</button>
+    await expect.poll(() => colours(10)).toBeGreaterThanOrEqual(3);
   });
 
   test('Elixir file renders with code content', async ({ page }) => {
@@ -133,14 +150,44 @@ test.describe('Multi-File Mode — Code File Rendering', () => {
   });
 });
 
-test.describe('Multi-File Mode — Comments on Code Files', () => {
+test.describe('Multi-File Mode — languages config', () => {
   test.beforeEach(async ({ page, request }) => {
     await clearAllComments(request);
     await loadPage(page);
   });
 
+  test('the session reports the configured file type and language', async ({ request }) => {
+    const session = await (await request.get('/api/session')).json();
+    const byPath = Object.fromEntries(session.files.map((f: { path: string }) => [f.path, f]));
+    expect(byPath['report.qmd']).toMatchObject({ file_type: 'markdown' });
+    expect(byPath['report.qmd'].lang).toBeUndefined();
+    expect(byPath['app.conf']).toMatchObject({ file_type: 'code', lang: 'yaml' });
+    expect(byPath['main.go'].lang).toBeUndefined();
+  });
+
+  test('a .qmd file matched as markdown renders as a document', async ({ page }) => {
+    const section = await revealFile(page, 'report.qmd');
+    await expect(section.locator('.document-wrapper')).toBeVisible();
+    await expect(section.locator('.document-wrapper strong')).toHaveText('every');
+  });
+
+  test('a .conf file matched as yaml is tokenized as YAML, not nginx', async ({ page }) => {
+    const section = await revealFile(page, 'app.conf');
+    await expect(diffLine(section, 2)).toContainText('port: 8080');
+    // YAML gives the key its own token ("  port", Pierre folds the indent in);
+    // nginx (Pierre's detection for .conf) makes one "  port: " token.
+    await expect(diffLine(section, 2).locator('span[style*="--diffs-token-light"]', { hasText: /^\s*port$/ })).toHaveCount(1);
+  });
+});
+
+test.describe('Multi-File Mode — Comments on Code Files', () => {
+  test.beforeEach(async ({ request }) => {
+    await clearAllComments(request);
+  });
+
   test('can add a comment on a Go file line', async ({ page, request }) => {
-    const section = await goSection(page);
+    await loadPage(page);
+    const section = await mainGoSection(page);
     const form = await openLineComment(page, section, 1);
 
     const textarea = form.locator('textarea');
@@ -154,6 +201,7 @@ test.describe('Multi-File Mode — Comments on Code Files', () => {
   });
 
   test('can add a comment on an Elixir file line', async ({ page, request }) => {
+    await loadPage(page);
     const section = await exSection(page);
     const form = await openLineComment(page, section, 1);
 
@@ -168,6 +216,7 @@ test.describe('Multi-File Mode — Comments on Code Files', () => {
   });
 
   test('can add a comment on a nested directory file', async ({ page, request }) => {
+    await loadPage(page);
     const section = await revealFile(page, 'lib/utils.ex');
     const form = await openLineComment(page, section, 1);
 
@@ -183,18 +232,10 @@ test.describe('Multi-File Mode — Comments on Code Files', () => {
 
   test('comment count reflects comments across all files', async ({ page, request }) => {
     // Add comments via API on different files
-    await request.post('/api/file/comments?path=main.go', {
-      data: { start_line: 1, end_line: 1, body: 'Go comment' },
-    });
-    await request.post('/api/file/comments?path=handler.ex', {
-      data: { start_line: 1, end_line: 1, body: 'Elixir comment' },
-    });
-    await request.post('/api/file/comments?path=lib/utils.ex', {
-      data: { start_line: 1, end_line: 1, body: 'Nested comment' },
-    });
-
-    await page.reload();
-    await expect(page.locator('.loading')).toBeHidden({ timeout: 10_000 });
+    await addComment(request, 'main.go', 1, 'Go comment');
+    await addComment(request, 'handler.ex', 1, 'Elixir comment');
+    await addComment(request, 'lib/utils.ex', 1, 'Nested comment');
+    await loadPage(page);
 
     const countEl = page.locator('#commentCount');
     await expect(countEl).toBeVisible();
@@ -203,12 +244,12 @@ test.describe('Multi-File Mode — Comments on Code Files', () => {
 });
 
 test.describe('Multi-File Mode — File Tree Interaction', () => {
-  test.beforeEach(async ({ page, request }) => {
+  test.beforeEach(async ({ request }) => {
     await clearAllComments(request);
-    await loadPage(page);
   });
 
   test('clicking a file in the tree scrolls to that section', async ({ page }) => {
+    await loadPage(page);
     const treeFile = page.locator('.tree-file-name', { hasText: 'config.ex' });
     await treeFile.click();
 
@@ -218,12 +259,8 @@ test.describe('Multi-File Mode — File Tree Interaction', () => {
   });
 
   test('file tree shows comment badges for files with comments', async ({ page, request }) => {
-    await request.post('/api/file/comments?path=main.go', {
-      data: { start_line: 1, end_line: 1, body: 'Badge test' },
-    });
-
-    await page.reload();
-    await expect(page.locator('.loading')).toBeHidden({ timeout: 10_000 });
+    await addComment(request, 'main.go', 1, 'Badge test');
+    await loadPage(page);
 
     // The tree file for main.go should have a comment badge
     const goTreeFile = page.locator('.tree-file').filter({ hasText: 'main.go' });

@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -560,6 +561,8 @@ var agentProbes = []agentProbe{
 	{"cline", nil, []string{".cline"}, ""},
 	{"codex", []string{"codex"}, nil, ""},
 	{"opencode", []string{"opencode"}, []string{".opencode"}, ""},
+	{"omo", []string{"omo"}, []string{".omo"}, ""},
+	{"omp", []string{"omp"}, []string{".omp"}, ""},
 	{"aider", []string{"aider"}, nil, ""},
 	{"qwen", []string{"qwen"}, []string{".qwen"}, ""},
 	// Ambiguous names: secondary version check prevents false positives from
@@ -568,7 +571,7 @@ var agentProbes = []agentProbe{
 	{"pi", []string{"pi"}, []string{".pi"}, "inflection"},
 	{"hermes", []string{"hermes"}, []string{".hermes"}, "hermes-ai"},
 	{"gemini", []string{"gemini"}, []string{".gemini"}, "google"},
-	{"grok", []string{"grok"}, []string{".grok"}, "xai"},
+	{"grok", []string{"grok"}, []string{".grok"}, "grok"},
 	{"ampcode", []string{"amp"}, []string{".config/amp"}, ""},
 }
 
@@ -611,8 +614,14 @@ func detectPresentAgents(homeDir string) []string {
 	return present
 }
 
+// Grok's CLI prints its name, version, optional commit and release channel,
+// not the vendor name. Anchor the whole output so unrelated grok tools do not
+// pass just because they mention Grok or xAI.
+var grokVersionPattern = regexp.MustCompile(`^grok [0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?(?: \([0-9a-fA-F]+\))?(?: \[(?:stable|alpha|enterprise)\])?$`)
+
 // confirmBinaryVersion runs "<bin> --version" with a short timeout and checks
-// whether the output contains the expected substring (case-insensitive). This
+// whether the output contains the expected substring (case-insensitive), or
+// matches the Grok CLI version format when expected is "grok". This
 // prevents false positives from unrelated binaries that share an ambiguous name.
 // Returns false if the binary doesn't support --version, times out, or the
 // output doesn't contain the expected string.
@@ -622,6 +631,9 @@ func confirmBinaryVersion(bin, expected string) bool {
 	out, err := exec.CommandContext(ctx, bin, "--version").CombinedOutput()
 	if err != nil {
 		return false
+	}
+	if expected == "grok" {
+		return grokVersionPattern.MatchString(strings.TrimSpace(string(out)))
 	}
 	return strings.Contains(strings.ToLower(string(out)), strings.ToLower(expected))
 }
@@ -677,33 +689,6 @@ func printMissingHints(missing []string) int {
 	return len(missing)
 }
 
-// hintMissingIntegrations prints a suggestion when AI tools are detected but
-// no crit integration is installed. Skipped when any integration already exists
-// or when CRIT_NO_INTEGRATION_CHECK is set.
-func hintMissingIntegrations() {
-	if os.Getenv("CRIT_NO_INTEGRATION_CHECK") != "" {
-		return
-	}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return
-	}
-	cwd, err := os.Getwd()
-	if err != nil {
-		return
-	}
-	hintMissingIntegrationsFor(cwd, home)
-}
-
-func hintMissingIntegrationsFor(cwd, home string) {
-	if len(installedAgents(cwd, home)) > 0 {
-		return
-	}
-	if missing := checkMissingIntegrations(cwd, home); len(missing) > 0 {
-		printMissingHints(missing)
-	}
-}
-
 // runCheck implements the "crit check" subcommand.
 func runCheck() {
 	cwd, err := os.Getwd()
@@ -749,6 +734,9 @@ func runCheck() {
 
 	fmt.Fprintln(os.Stderr)
 	printForgeCLIHints(forgeCLIs)
+
+	fmt.Fprintln(os.Stderr)
+	printUserDirs(os.Stderr, home)
 }
 
 type forgeCLIStatus struct {

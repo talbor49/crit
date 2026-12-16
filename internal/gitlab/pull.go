@@ -5,13 +5,11 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"os"
 	"strings"
 	"time"
 
-	"github.com/tomasz-tomczyk/crit/internal/clicmd"
 	"github.com/tomasz-tomczyk/crit/internal/config"
 	"github.com/tomasz-tomczyk/crit/internal/forge"
 	"github.com/tomasz-tomczyk/crit/internal/review"
@@ -23,37 +21,6 @@ type pullFlags struct {
 	spec      string
 	outputDir string
 	sessionID string
-}
-
-func parsePullFlags(args []string) (pullFlags, error) {
-	var flags pullFlags
-	for i := 0; i < len(args); i++ {
-		switch args[i] {
-		case "--output", "-o":
-			if i+1 >= len(args) {
-				return flags, fmt.Errorf("%s requires a value", args[i])
-			}
-			i++
-			flags.outputDir = args[i]
-		case "--session":
-			if i+1 >= len(args) {
-				return flags, fmt.Errorf("--session requires a value")
-			}
-			i++
-			flags.sessionID = args[i]
-		default:
-			if flags.spec != "" {
-				return flags, usagePullError()
-			}
-			flags.spec = args[i]
-		}
-	}
-	return flags, nil
-}
-
-func usagePullError() error {
-	fmt.Fprintln(os.Stderr, "Usage: crit pull [--session <id>] [--output <dir>] [mr-iid|url]")
-	return clicmd.ExitError{Code: 1, Err: errors.New("exit")}
 }
 
 type gitlabPositionLine struct {
@@ -99,13 +66,6 @@ type gitlabDiscussion struct {
 
 func runPull(ctx context.Context, request forge.PullRequest) (forge.PullResult, error) {
 	flags := pullFlags{spec: request.ChangeSpec, outputDir: request.OutputDir, sessionID: request.SessionID}
-	if request.Args != nil {
-		var err error
-		flags, err = parsePullFlags(request.Args)
-		if err != nil {
-			return forge.PullResult{}, err
-		}
-	}
 	id, err := resolveChangeID(ctx, request.Repo, flags.spec)
 	if err != nil {
 		return forge.PullResult{}, err
@@ -125,20 +85,25 @@ func runPull(ctx context.Context, request forge.PullRequest) (forge.PullResult, 
 	if err != nil {
 		return forge.PullResult{}, err
 	}
-	cj, err := loadOrInitializeReview(critPath)
+	// Probe before taking the review lock: it makes an HTTP call to the daemon.
+	daemonFocus := session.ProbeDaemonFocus()
+	var imported, updated int
+	err = session.WithReviewWriteLock(critPath, func() error {
+		cj, err := loadOrInitializeReview(critPath)
+		if err != nil {
+			return err
+		}
+		if err := checkGitLabSyncAllowed(cj, "crit pull"); err != nil {
+			return err
+		}
+		imported, updated = mergeDiscussions(&cj, discussions, session.PullScopeFor(daemonFocus, &cj))
+		if imported+updated == 0 {
+			return nil
+		}
+		return review.SaveCritJSON(critPath, cj)
+	})
 	if err != nil {
 		return forge.PullResult{}, err
-	}
-	if err := checkGitLabSyncAllowed(cj, "crit pull"); err != nil {
-		return forge.PullResult{}, err
-	}
-
-	scope := session.ResolvePullScope(&cj)
-	imported, updated := mergeDiscussions(&cj, discussions, scope)
-	if imported+updated > 0 {
-		if err := review.SaveCritJSON(critPath, cj); err != nil {
-			return forge.PullResult{}, err
-		}
 	}
 	if imported+updated == 0 {
 		fmt.Printf("No new inline comments found on MR !%d\n", id.Number)
@@ -179,7 +144,7 @@ func loadOrInitializeReview(critPath string) (session.CritJSON, error) {
 	if cj.Files == nil {
 		cj.Files = make(map[string]session.CritJSONFile)
 		cj.Branch = vcs.CurrentBranch()
-		cfg := config.LoadConfig("")
+		cfg := config.LoadCurrentConfigOrGlobal()
 		base := cfg.BaseBranch
 		if base == "" {
 			base = vcs.DefaultBaseRef()

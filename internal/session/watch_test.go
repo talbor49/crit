@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -15,6 +16,7 @@ import (
 func TestWatchFileMtimes_ClearAllCommentsPreservesNextRoundDiff(t *testing.T) {
 	s := newTestSession(t)
 	s.Mode = "files"
+	s.pollInterval = testPollInterval
 	s.lastRoundEdits = 2
 	for _, f := range s.Files {
 		f.FileHash = fileHash([]byte(f.Content))
@@ -46,14 +48,14 @@ func TestWatchFileMtimes_ClearAllCommentsPreservesNextRoundDiff(t *testing.T) {
 
 	// A fixture restoration can be detected between tests, before cleanup.
 	previous := "# Plan\n\nRestored baseline\n"
-	writeFile(t, s.Files[0].AbsPath, previous)
+	writeFileNewMtime(t, s.Files[0].AbsPath, previous)
 	waitForEvent("edit-detected")
 	s.ClearAllComments()
 	if edits := s.GetLastRoundEdits(); edits != 0 {
 		t.Fatalf("last round edits after cleanup = %d; want 0", edits)
 	}
 	current := "# Plan\n\nNext round edit\n"
-	writeFile(t, s.Files[0].AbsPath, current)
+	writeFileNewMtime(t, s.Files[0].AbsPath, current)
 	waitForEvent("edit-detected")
 	s.SignalRoundComplete()
 	waitForEvent("file-changed")
@@ -70,6 +72,182 @@ func TestWatchFileMtimes_ClearAllCommentsPreservesNextRoundDiff(t *testing.T) {
 	}
 }
 
+// TestWatchFileMtimes_ReviewerEditKeepsRoundDiffBase covers #1082: an edit
+// made while the reviewer is still reviewing (not waiting for the agent) is
+// part of the round. It updates the content but keeps the round's diff base
+// and does not count as an agent edit. The next base is taken at the agent's
+// first edit after Finish, so it includes the reviewer's edit.
+func TestWatchFileMtimes_ReviewerEditKeepsRoundDiffBase(t *testing.T) {
+	round1 := "# Plan\n\nRound one text\n\nTypo here\n"
+	round2 := "# Plan\n\nRound TWO text\n\nTypo here\n"
+	liveEdit := "# Plan\n\nRound TWO text\n\nTypo fixed\n"
+	round3 := "# Plan\n\nRound THREE text\n\nTypo fixed\n"
+
+	s := newTestSession(t)
+	s.Mode = "files"
+	s.pollInterval = testPollInterval
+	path := s.Files[0].AbsPath
+	writeFile(t, path, round1)
+	s.Files[0].Content = round1
+	for _, f := range s.Files {
+		f.FileHash = fileHash([]byte(f.Content))
+	}
+	events := s.Subscribe()
+	defer s.Unsubscribe(events)
+	stopWatcher := startWatcher(t, s.watchFileMtimes)
+	defer stopWatcher()
+
+	// Round 1: the reviewer finishes, the agent edits, the round completes.
+	s.setWaitingForAgent(true)
+	writeFileNewMtime(t, path, round2)
+	waitForSSE(t, events, "edit-detected")
+	s.SignalRoundComplete()
+	waitForSSE(t, events, "file-changed")
+
+	diffBase := func() string {
+		t.Helper()
+		d, ok := s.GetFileDiffSnapshot("plan.md", false)
+		if !ok {
+			t.Fatal("plan.md diff missing")
+		}
+		return d["previous_content"].(string)
+	}
+	if got := diffBase(); got != round1 {
+		t.Fatalf("round 2 base = %q; want %q", got, round1)
+	}
+
+	// Round 2: the reviewer edits the file while still reviewing.
+	writeFileNewMtime(t, path, liveEdit)
+	waitForSSE(t, events, "edit-detected")
+	if got := diffBase(); got != round1 {
+		t.Errorf("mid-round edit replaced the round 2 base: got %q; want %q", got, round1)
+	}
+
+	// Finish round 2: the edit count starts again, and the agent's edit takes
+	// the base as the reviewer left it.
+	s.setWaitingForAgent(true)
+	if n := s.GetPendingEdits(); n != 0 {
+		t.Errorf("pending edits after Finish = %d; want 0 (the reviewer's edit is not the agent's)", n)
+	}
+	writeFileNewMtime(t, path, round3)
+	waitForSSE(t, events, "edit-detected")
+	if n := s.GetPendingEdits(); n != 1 {
+		t.Errorf("pending edits after agent edit = %d; want 1", n)
+	}
+	s.SignalRoundComplete()
+	waitForSSE(t, events, "file-changed")
+	if got := diffBase(); got != liveEdit {
+		t.Errorf("round 3 base = %q; want %q", got, liveEdit)
+	}
+}
+
+// TestWatchFileMtimes_ReviewerEditToFileAgentLeavesAlone: the reviewer edits
+// notes.md during the round, presses Finish, and the agent edits only
+// plan.md. The next round must not show the reviewer's own edit to notes.md
+// as a change.
+func TestWatchFileMtimes_ReviewerEditToFileAgentLeavesAlone(t *testing.T) {
+	dir := t.TempDir()
+	planPath := filepath.Join(dir, "plan.md")
+	notesPath := filepath.Join(dir, "notes.md")
+	writeFile(t, planPath, "# Plan\n\nv1\n")
+	writeFile(t, notesPath, "# Notes\n\nTypo here\n")
+	s := &Session{
+		Mode:         "files",
+		RepoRoot:     dir,
+		ReviewRound:  1,
+		pollInterval: testPollInterval,
+		Files: []*FileEntry{
+			{Path: "plan.md", AbsPath: planPath, Status: "modified", FileType: "markdown",
+				Content: "# Plan\n\nv1\n", FileHash: fileHash([]byte("# Plan\n\nv1\n")), Comments: []Comment{}},
+			{Path: "notes.md", AbsPath: notesPath, Status: "modified", FileType: "markdown",
+				Content: "# Notes\n\nTypo here\n", FileHash: fileHash([]byte("# Notes\n\nTypo here\n")), Comments: []Comment{}},
+		},
+		subscribers:   make(map[chan SSEEvent]struct{}),
+		roundComplete: make(chan struct{}, 1),
+	}
+	events := s.Subscribe()
+	defer s.Unsubscribe(events)
+	stopWatcher := startWatcher(t, s.watchFileMtimes)
+	defer stopWatcher()
+
+	fixed := "# Notes\n\nTypo fixed\n"
+	writeFileNewMtime(t, notesPath, fixed)
+	waitForSSE(t, events, "edit-detected")
+	s.setWaitingForAgent(true)
+	writeFileNewMtime(t, planPath, "# Plan\n\nv2\n")
+	waitForSSE(t, events, "edit-detected")
+	s.SignalRoundComplete()
+	waitForSSE(t, events, "file-changed")
+
+	d, ok := s.GetFileDiffSnapshot("notes.md", false)
+	if !ok {
+		t.Fatal("notes.md diff missing")
+	}
+	if base, hunks := d["previous_content"], len(d["hunks"].([]vcs.DiffHunk)); base != fixed || hunks != 0 {
+		t.Errorf("notes.md: base = %q, %d hunks; want %q, 0 hunks", base, hunks, fixed)
+	}
+	d, _ = s.GetFileDiffSnapshot("plan.md", false)
+	if base := d["previous_content"]; base != "# Plan\n\nv1\n" {
+		t.Errorf("plan.md base = %q; want v1", base)
+	}
+}
+
+// TestWatchFileMtimes_RoundCompleteWithoutFinish covers rounds the agent
+// starts without the reviewer pressing Finish (it re-runs crit, or calls
+// round-complete directly). Each round diffs from the content the round
+// started with, and a file the round did not change has no diff.
+func TestWatchFileMtimes_RoundCompleteWithoutFinish(t *testing.T) {
+	round1 := "# Plan\n\nalpha\n"
+	round2 := "# Plan\n\nbeta\n"
+	round3 := "# Plan\n\ngamma\n"
+
+	s := newTestSession(t)
+	s.Mode = "files"
+	s.pollInterval = testPollInterval
+	path := s.Files[0].AbsPath
+	writeFile(t, path, round1)
+	s.Files[0].Content = round1
+	for _, f := range s.Files {
+		f.FileHash = fileHash([]byte(f.Content))
+	}
+	events := s.Subscribe()
+	defer s.Unsubscribe(events)
+	stopWatcher := startWatcher(t, s.watchFileMtimes)
+	defer stopWatcher()
+
+	diff := func() (string, int) {
+		t.Helper()
+		d, ok := s.GetFileDiffSnapshot("plan.md", false)
+		if !ok {
+			t.Fatal("plan.md diff missing")
+		}
+		return d["previous_content"].(string), len(d["hunks"].([]vcs.DiffHunk))
+	}
+
+	for _, step := range []struct{ next, wantBase string }{
+		{round2, round1},
+		{round3, round2},
+	} {
+		writeFileNewMtime(t, path, step.next)
+		waitForSSE(t, events, "edit-detected")
+		s.SignalRoundComplete()
+		waitForSSE(t, events, "file-changed")
+		if base, _ := diff(); base != step.wantBase {
+			t.Errorf("base after round-complete = %q; want %q", base, step.wantBase)
+		}
+	}
+	if n := s.GetLastRoundEdits(); n != 1 {
+		t.Errorf("last round edits = %d; want 1", n)
+	}
+
+	// A round that leaves the file alone has no diff.
+	s.SignalRoundComplete()
+	waitForSSE(t, events, "file-changed")
+	if base, hunks := diff(); base != round3 || hunks != 0 {
+		t.Errorf("unchanged round: base = %q, %d hunks; want %q, 0 hunks", base, hunks, round3)
+	}
+}
+
 // TestWatchFileMtimes_CommentNotLostOnFileChange verifies that a comment added
 // concurrently with the file watcher detecting a content change is not silently
 // discarded. This exercises the fix for the race where:
@@ -83,11 +261,14 @@ func TestWatchFileMtimes_CommentNotLostOnFileChange(t *testing.T) {
 	mdPath := filepath.Join(dir, "plan.md")
 	content := "# Plan\n\nStep 1\n"
 	writeFile(t, mdPath, content)
+	otherPath := filepath.Join(dir, "other.md")
+	writeFile(t, otherPath, "# Other\n")
 
 	s := &Session{
-		Mode:        "files",
-		RepoRoot:    dir,
-		ReviewRound: 1,
+		Mode:         "files",
+		RepoRoot:     dir,
+		ReviewRound:  1,
+		pollInterval: testPollInterval,
 
 		Files: []*FileEntry{
 			{
@@ -99,16 +280,24 @@ func TestWatchFileMtimes_CommentNotLostOnFileChange(t *testing.T) {
 				FileHash: fileHash([]byte(content)),
 				Comments: []Comment{},
 			},
+			{
+				Path:     "other.md",
+				AbsPath:  otherPath,
+				Status:   "modified",
+				FileType: "markdown",
+				Content:  "# Other\n",
+				FileHash: fileHash([]byte("# Other\n")),
+				Comments: []Comment{},
+			},
 		},
 		subscribers:   make(map[chan SSEEvent]struct{}),
 		roundComplete: make(chan struct{}, 1),
 	}
+	events := s.Subscribe()
+	defer s.Unsubscribe(events)
 
-	stop := make(chan struct{})
-	defer close(stop)
-
-	// Start the file watcher in the background.
-	go s.watchFileMtimes(stop)
+	stopWatcher := startWatcher(t, s.watchFileMtimes)
+	defer stopWatcher()
 
 	// Add a comment while the file hasn't changed — this should persist.
 	_, ok := s.AddComment("plan.md", 1, 1, "", "important feedback", "", "tester", "")
@@ -116,13 +305,14 @@ func TestWatchFileMtimes_CommentNotLostOnFileChange(t *testing.T) {
 		t.Fatal("AddComment failed")
 	}
 
-	// Give the watcher one tick to confirm it doesn't clear comments
-	// when the file hasn't changed.
-	time.Sleep(1500 * time.Millisecond)
+	// Change a different file and wait for the watcher to report it: that
+	// pass also visited plan.md, after the comment was added.
+	writeFileNewMtime(t, otherPath, "# Other\n\nEdited\n")
+	waitForSSE(t, events, "edit-detected")
 
 	comments := s.GetComments("plan.md")
 	if len(comments) != 1 {
-		t.Fatalf("expected 1 comment before file change, got %d", len(comments))
+		t.Fatalf("expected 1 comment on the unchanged file, got %d", len(comments))
 	}
 	if comments[0].Body != "important feedback" {
 		t.Errorf("comment body = %q", comments[0].Body)
@@ -139,9 +329,10 @@ func TestWatchFileMtimes_ConcurrentAddDuringChange(t *testing.T) {
 	writeFile(t, mdPath, content)
 
 	s := &Session{
-		Mode:        "files",
-		RepoRoot:    dir,
-		ReviewRound: 1,
+		Mode:         "files",
+		RepoRoot:     dir,
+		ReviewRound:  1,
+		pollInterval: testPollInterval,
 
 		Files: []*FileEntry{
 			{
@@ -158,22 +349,25 @@ func TestWatchFileMtimes_ConcurrentAddDuringChange(t *testing.T) {
 		roundComplete: make(chan struct{}, 1),
 	}
 
-	stop := make(chan struct{})
-
-	// Start the file watcher.
-	go s.watchFileMtimes(stop)
+	stopWatcher := startWatcher(t, s.watchFileMtimes)
+	defer stopWatcher()
 
 	// Concurrently: add comments in a tight loop while modifying the file on disk.
 	var wg sync.WaitGroup
 
 	// Writer goroutine: keep modifying the file to trigger the watcher's change path.
+	start := time.Now()
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
 		for i := 0; i < 10; i++ {
 			newContent := []byte("# Plan\n\n## Revision " + string(rune('A'+i)) + "\n\nUpdated\n")
+			// Distinct mtimes keep coarse-timestamp filesystems detecting each
+			// write. No t.Fatal here: this is not the test goroutine.
 			os.WriteFile(mdPath, newContent, 0644)
-			time.Sleep(200 * time.Millisecond)
+			mtime := start.Add(time.Duration(i+1) * time.Second)
+			os.Chtimes(mdPath, mtime, mtime)
+			time.Sleep(2 * testPollInterval)
 		}
 	}()
 
@@ -184,15 +378,18 @@ func TestWatchFileMtimes_ConcurrentAddDuringChange(t *testing.T) {
 			defer wg.Done()
 			for j := 0; j < 20; j++ {
 				s.AddComment("plan.md", 1, 1, "", "concurrent comment", "", "tester", "")
-				time.Sleep(50 * time.Millisecond)
+				time.Sleep(testPollInterval / 2)
 			}
 		}()
 	}
 
 	wg.Wait()
-	close(stop)
 
-	// The primary assertion is that the race detector does not fire.
+	// The primary assertion is that the race detector does not fire. The
+	// watcher must also have seen the edits, or the change path never ran.
+	waitUntil(t, "watcher to detect the file edits", func() bool { return s.GetPendingEdits() > 0 })
+	stopWatcher()
+
 	// As a secondary check, verify the session is in a consistent state.
 	s.mu.RLock()
 	f := s.fileByPathLocked("plan.md")
@@ -526,6 +723,19 @@ func TestCarryForwardComment_PreservesLastPushedBodyHash(t *testing.T) {
 	}
 }
 
+// countingVCS counts completed working-tree fingerprints so a test can tell
+// whether, and when, watchGit polled the VCS.
+type countingVCS struct {
+	vcs.VCS
+	calls atomic.Int32
+}
+
+func (c *countingVCS) WorkingTreeFingerprint() string {
+	fp := c.VCS.WorkingTreeFingerprint()
+	c.calls.Add(1)
+	return fp
+}
+
 // TestWatchGit_SkipsGitStatusWhenNotWaiting verifies that watchGit does not
 // detect edits when waitingForAgent is false, and does detect them once
 // waitingForAgent is set to true.
@@ -538,12 +748,18 @@ func TestWatchGit_SkipsGitStatusWhenNotWaiting(t *testing.T) {
 	gitT(t, dir, "add", "file.go")
 	gitT(t, dir, "commit", "-m", "add file")
 
+	// GitVCS.WorkingTreeFingerprint runs `git status` in the cwd. t.Chdir is
+	// registered before the watcher's cleanup, so the watcher stops first.
+	t.Chdir(dir)
+	vc := &countingVCS{VCS: &vcs.GitVCS{}}
 	s := &Session{
-		Mode:        "git",
-		RepoRoot:    dir,
-		Branch:      "feat",
-		BaseRef:     "main",
-		ReviewRound: 1,
+		VCS:          vc,
+		Mode:         "git",
+		RepoRoot:     dir,
+		Branch:       "feat",
+		BaseRef:      "main",
+		ReviewRound:  1,
+		pollInterval: testPollInterval,
 		Files: []*FileEntry{
 			{
 				Path:     "file.go",
@@ -557,37 +773,32 @@ func TestWatchGit_SkipsGitStatusWhenNotWaiting(t *testing.T) {
 		roundComplete: make(chan struct{}, 1),
 	}
 
-	stop := make(chan struct{})
-	defer close(stop)
+	// watchGit starts with waitingForAgent = false (default).
+	stopWatcher := startWatcher(t, s.watchGit)
+	defer stopWatcher()
 
-	// Start watchGit with waitingForAgent = false (default).
-	// WorkingTreeFingerprint uses cwd, so chdir before starting.
-	origDir, _ := os.Getwd()
-	os.Chdir(dir)
-	defer os.Chdir(origDir)
-	go s.watchGit(stop)
-
-	// Create an untracked file — this changes git status --porcelain output.
-	time.Sleep(500 * time.Millisecond) // let watcher start
+	// An untracked file changes `git status --porcelain`, but while not
+	// waiting for the agent the watcher must not poll git at all. A negative
+	// can only be observed over time: give it many ticks.
 	writeFile(t, filepath.Join(dir, "untracked1.txt"), "hello\n")
-
-	// Wait for a couple of watcher ticks — should NOT detect edits.
-	time.Sleep(2500 * time.Millisecond)
+	time.Sleep(20 * testPollInterval)
+	if n := vc.calls.Load(); n != 0 {
+		t.Errorf("watcher polled git %d times while not waiting for agent", n)
+	}
 	if edits := s.GetPendingEdits(); edits != 0 {
 		t.Errorf("expected 0 edits while not waiting for agent, got %d", edits)
 	}
 
-	// Now set waitingForAgent = true and wait for the baseline tick.
+	// Once waiting, the first poll records a baseline; wait for it so the
+	// next write is guaranteed to differ from the baseline.
 	s.setWaitingForAgent(true)
-	time.Sleep(1500 * time.Millisecond) // baseline tick
-
-	// Create another new file to change the fingerprint from the baseline.
-	writeFile(t, filepath.Join(dir, "untracked2.txt"), "world\n")
-	time.Sleep(2500 * time.Millisecond)
-
-	if edits := s.GetPendingEdits(); edits == 0 {
-		t.Error("expected edits > 0 after setting waitingForAgent = true")
+	waitUntil(t, "baseline fingerprint", func() bool { return vc.calls.Load() >= 1 })
+	if edits := s.GetPendingEdits(); edits != 0 {
+		t.Errorf("baseline poll counted %d edits, want 0", edits)
 	}
+
+	writeFile(t, filepath.Join(dir, "untracked2.txt"), "world\n")
+	waitUntil(t, "edit detection", func() bool { return s.GetPendingEdits() > 0 })
 }
 
 func TestRestoreOrphanedComments(t *testing.T) {
@@ -1838,5 +2049,202 @@ func TestOnLiveRoundStart_OnlyForLiveAndPreviewReviews(t *testing.T) {
 	}
 	if s3.ReviewRound != 2 {
 		t.Fatalf("ReviewRound = %d, want 2", s3.ReviewRound)
+	}
+}
+
+// testPollInterval replaces the watchers' 1s production tick in tests.
+const testPollInterval = 10 * time.Millisecond
+
+// startWatcher runs a watcher loop and returns an idempotent stop function
+// that waits for it to exit; it is also registered as cleanup.
+func startWatcher(t *testing.T, watch func(stop <-chan struct{})) func() {
+	t.Helper()
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		watch(stop)
+	}()
+	var once sync.Once
+	stopFn := func() { once.Do(func() { close(stop); <-done }) }
+	t.Cleanup(stopFn)
+	return stopFn
+}
+
+// waitUntil polls cond until it holds, failing the test after 10s.
+func waitUntil(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(testPollInterval)
+	}
+}
+
+// waitForSSE waits for an event of the given type, skipping others.
+func waitForSSE(t *testing.T, events chan SSEEvent, kind string) {
+	t.Helper()
+	timer := time.NewTimer(10 * time.Second)
+	defer timer.Stop()
+	for {
+		select {
+		case event := <-events:
+			if event.Type == kind {
+				return
+			}
+		case <-timer.C:
+			t.Fatalf("timed out waiting for %s", kind)
+		}
+	}
+}
+
+// writeFileNewMtime writes content and makes sure the file's mtime moves
+// forward, so mtime-based watchers notice the change even on filesystems with
+// coarse timestamp resolution.
+func writeFileNewMtime(t *testing.T, path, content string) {
+	t.Helper()
+	var prev time.Time
+	if info, err := os.Stat(path); err == nil {
+		prev = info.ModTime()
+	}
+	writeFile(t, path, content)
+	mtime := time.Now()
+	if !mtime.After(prev.Add(time.Second)) {
+		mtime = prev.Add(2 * time.Second)
+	}
+	if err := os.Chtimes(path, mtime, mtime); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestQuoteOnLines(t *testing.T) {
+	tests := []struct {
+		name  string
+		lines []string
+		quote string
+		want  bool
+	}{
+		{"still there", []string{"The brown fox jumps over the lazy dog."}, "The brown fox", true},
+		{"quoted words changed", []string{"The red fox jumps over the lazy dog."}, "The brown fox", false},
+		{"typo fixed inside the quote", []string{"The brown fox jumps."}, "The brwn fox", false},
+		{"markdown formatting and link target in the source",
+			[]string{"**The brown** fox jumps over [the lazy dog](https://example.com)."},
+			"The brown fox jumps over the lazy dog", true},
+		{"diagram label lines joined by <br/>",
+			[]string{`  P1["PreToolUse hooks<br/>deny_root_grep<br/>stdout_guard is OFF"]`},
+			"PreToolUse hooksdeny_root_grepstdout_guard is OFF", true},
+		{"quote across two lines", []string{"first line ends here", "and the second begins"}, "ends here and the second", true},
+		{"quote with no letters or digits", []string{"A line that changed."}, "— …", true},
+		{"word cut from the middle of the quote",
+			[]string{"Release notes are published every afternoon by the docs team."},
+			"published every Friday afternoon", false},
+		{"only punctuation or spacing changed",
+			[]string{"Release notes are published  every Friday afternoon, by the docs team."},
+			"published every Friday afternoon by", true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := quoteOnLines(tt.lines, 1, len(tt.lines), tt.quote); got != tt.want {
+				t.Errorf("quoteOnLines(%q) = %v, want %v", tt.quote, got, tt.want)
+			}
+		})
+	}
+	// A range outside the file can't be checked; leave the comment as it is.
+	if !quoteOnLines([]string{"one line"}, 2, 3, "anything") {
+		t.Error("out-of-range lines should not mark the quote missing")
+	}
+}
+
+// A comment on selected text is about its quote. A light edit leaves the line
+// similar enough to keep its anchor, but if the quoted words themselves are
+// gone the comment is Drifted. A whole-line comment on the same line is not.
+func TestCarryForward_QuoteChangedMarksDrifted(t *testing.T) {
+	dir := t.TempDir()
+	mdPath := filepath.Join(dir, "plan.md")
+	oldContent := "# Plan\n\nThe brown fox jumps over the lazy dog near the old river bank.\n"
+	newContent := "# Plan\n\nThe red fox jumps over the lazy dog near the old river bank.\n"
+	os.WriteFile(mdPath, []byte(newContent), 0644)
+
+	comment := func(id, quote string) Comment {
+		return Comment{
+			ID: id, StartLine: 3, EndLine: 3, Body: "Which fox?", Quote: quote,
+			Anchor: "The brown fox jumps over the lazy dog near the old river bank.",
+			Scope:  "line", CreatedAt: "2026-01-01T00:00:00Z", UpdatedAt: "2026-01-01T00:00:00Z",
+		}
+	}
+	s := &Session{
+		Mode:     "files",
+		RepoRoot: dir,
+		Files: []*FileEntry{{
+			Path: "plan.md", AbsPath: mdPath, Status: "modified", FileType: "markdown",
+			Content: newContent, PreviousContent: oldContent, Comments: []Comment{},
+			PreviousComments: []Comment{comment("c_quote", "The brown fox"), comment("c_line", "")},
+		}},
+		roundComplete: make(chan struct{}, 1),
+	}
+
+	s.carryForwardComments()
+
+	got := map[string]Comment{}
+	for _, c := range s.Files[0].Comments {
+		got[c.ID] = c
+	}
+	if c := got["c_quote"]; !c.Drifted || c.StartLine != 3 {
+		t.Errorf("quoted comment: Drifted=%v line=%d, want Drifted=true line 3", c.Drifted, c.StartLine)
+	}
+	if c := got["c_line"]; c.Drifted || c.StartLine != 3 {
+		t.Errorf("whole-line comment: Drifted=%v line=%d, want Drifted=false line 3", c.Drifted, c.StartLine)
+	}
+}
+
+// Git-mode mid-round remap must mark quote drift the same way round complete does.
+func TestRemapCommentsToContent_QuoteChangedMarksDrifted(t *testing.T) {
+	oldContent := "# Plan\n\nThe brown fox jumps over the lazy dog near the old river bank.\n"
+	newContent := "# Plan\n\nThe red fox jumps over the lazy dog near the old river bank.\n"
+	comments := []Comment{{
+		ID: "c_quote", StartLine: 3, EndLine: 3, Body: "Which fox?", Quote: "The brown fox",
+		Anchor: "The brown fox jumps over the lazy dog near the old river bank.",
+		Scope:  "line",
+	}}
+	got, moved := remapCommentsToContent(comments, oldContent, newContent)
+	if !moved {
+		t.Fatal("expected moved=true when quote drift flips")
+	}
+	if !got[0].Drifted || got[0].StartLine != 3 {
+		t.Errorf("Drifted=%v line=%d, want Drifted=true line 3", got[0].Drifted, got[0].StartLine)
+	}
+}
+
+// Without an anchor, remap must still keep the quote-drift result (not the
+// prior Drifted=false).
+func TestRemapCommentsToContent_QuoteChangedWithoutAnchorMarksDrifted(t *testing.T) {
+	oldContent := "# Plan\n\nThe brown fox jumps over the lazy dog near the old river bank.\n"
+	newContent := "# Plan\n\nThe red fox jumps over the lazy dog near the old river bank.\n"
+	comments := []Comment{{
+		ID: "c_quote", StartLine: 3, EndLine: 3, Body: "Which fox?", Quote: "The brown fox",
+		Scope: "line",
+	}}
+	got, moved := remapCommentsToContent(comments, oldContent, newContent)
+	if !moved {
+		t.Fatal("expected moved=true when quote drift flips")
+	}
+	if !got[0].Drifted {
+		t.Errorf("anchorless quoted comment: Drifted=false, want true after quote words change")
+	}
+}
+
+func TestRemapCommentsToContent_DeletedLastLineStaysAtEnd(t *testing.T) {
+	oldContent := "# Plan\n\nKeep this paragraph.\nRemove this footer."
+	newContent := "# Plan\n\nFirst addition.\nSecond addition.\nKeep this paragraph."
+	comments := []Comment{{
+		ID: "c_footer", StartLine: 4, EndLine: 4, Body: "Review the footer.",
+		Anchor: "Remove this footer.", Scope: "line",
+	}}
+
+	got, moved := remapCommentsToContent(comments, oldContent, newContent)
+	if !moved || got[0].StartLine != 5 || got[0].EndLine != 5 || !got[0].Drifted {
+		t.Fatalf("comment = %+v, moved = %v; want a drifted comment on line 5", got[0], moved)
 	}
 }

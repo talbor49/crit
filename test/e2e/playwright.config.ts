@@ -5,10 +5,11 @@ const isWindows = os.platform() === 'win32';
 const GIT_PORT = process.env.CRIT_TEST_PORT || '3123';
 const FILE_PORT = process.env.CRIT_TEST_FILE_PORT || '3124';
 const SINGLE_PORT = process.env.CRIT_TEST_SINGLE_PORT || '3125';
-const NOGIT_PORT = process.env.CRIT_TEST_NOGIT_PORT || '3126';
 const MULTI_PORT = process.env.CRIT_TEST_MULTI_PORT || '3127';
 const RANGE_PORT = process.env.CRIT_TEST_RANGE_PORT || '3128';
 const LIVE_PORT = process.env.CRIT_TEST_LIVE_PORT || '3129';
+// Preview of a lone Excalidraw scene (the canvas page).
+const PREVIEW_PORT = process.env.CRIT_TEST_PREVIEW_PORT || '3126';
 // Large-review perf fixture (300 files / ~9k changed lines + big markdown).
 const PERF_PORT = process.env.CRIT_TEST_PERF_PORT || '3134';
 // Huge-review fixture (~2,500 files) whose flat document is taller than 2^22px.
@@ -26,6 +27,7 @@ const debug = !!process.env.E2E_DEBUG;
 // pre-started by run.sh, so the kept entry is always reused, never booted.
 // Unset (default): all entries — local runs behave exactly as before.
 const ONLY_SERVER = process.env.E2E_ONLY_SERVER || 'all';
+const STRICT_FLAKE_SERVERS = new Set(['perf', 'huge']);
 
 interface FixtureServer {
   key: string;
@@ -35,6 +37,10 @@ interface FixtureServer {
   timeout: number;
   stdout: 'pipe';
 }
+
+// SIGTERM (not Playwright's default SIGKILL) lets the fixture script's trap
+// stop its crit child and delete its temp dirs (lib.sh e2e_cleanup).
+const gracefulShutdown = { signal: 'SIGTERM' as const, timeout: 5_000 };
 
 const allFixtureServers: FixtureServer[] = [
   {
@@ -57,14 +63,6 @@ const allFixtureServers: FixtureServer[] = [
     key: 'single',
     command: `bash setup-fixtures-singlefile.sh ${SINGLE_PORT}`,
     url: `http://localhost:${SINGLE_PORT}/api/session`,
-    reuseExistingServer: true,
-    timeout: 30_000,
-    stdout: 'pipe',
-  },
-  {
-    key: 'nogit',
-    command: `bash setup-fixtures-nogit.sh ${NOGIT_PORT}`,
-    url: `http://localhost:${NOGIT_PORT}/api/session`,
     reuseExistingServer: true,
     timeout: 30_000,
     stdout: 'pipe',
@@ -94,6 +92,14 @@ const allFixtureServers: FixtureServer[] = [
     stdout: 'pipe',
   },
   {
+    key: 'preview',
+    command: `bash setup-fixtures-preview.sh ${PREVIEW_PORT}`,
+    url: `http://localhost:${PREVIEW_PORT}/api/session`,
+    reuseExistingServer: true,
+    timeout: 30_000,
+    stdout: 'pipe',
+  },
+  {
     key: 'perf',
     command: `bash setup-fixtures-perf.sh ${PERF_PORT}`,
     url: `http://localhost:${PERF_PORT}/api/session`,
@@ -117,6 +123,12 @@ export default defineConfig({
   testDir: './tests',
   fullyParallel: false,
   retries: process.env.CI ? 1 : 0,
+  // The structural guardrail projects must be deterministic: a pass-on-retry
+  // there hides a real regression (perf's tree-jump flaked in most CI runs
+  // before its settle check tolerated Pierre remounts). run.sh runs each
+  // project in its own invocation with E2E_ONLY_SERVER set, so this scopes
+  // the strict mode to those projects without touching global retries.
+  failOnFlakyTests: !!process.env.CI && STRICT_FLAKE_SERVERS.has(ONLY_SERVER),
   workers: 1,
   reporter: process.env.CI
     ? [['github'], ['html', { open: 'never' }], ['list']]
@@ -142,7 +154,7 @@ export default defineConfig({
   projects: [
     {
       name: 'git-mode',
-      testMatch: /^(?!.*\.(filemode|singlefile|multifile|nogit|rangemode|mobile|livemode|perf|huge)\.).*\.spec\.ts$/,
+      testMatch: /^(?!.*\.(filemode|singlefile|multifile|rangemode|mobile|livemode|previewmode|perf|huge)\.).*\.spec\.ts$/,
       use: {
         browserName: 'chromium',
         baseURL: `http://localhost:${GIT_PORT}`,
@@ -178,16 +190,6 @@ export default defineConfig({
       },
     },
     {
-      // Runs targeted no-git tests against a fixture with NO git repo.
-      // Verifies that file-mode works identically outside any git repository.
-      name: 'no-git-mode',
-      testMatch: /\.nogit\.spec\.ts$/,
-      use: {
-        browserName: 'chromium',
-        baseURL: `http://localhost:${NOGIT_PORT}`,
-      },
-    },
-    {
       name: 'multi-file-mode',
       testMatch: /\.multifile\.spec\.ts$/,
       use: {
@@ -216,6 +218,17 @@ export default defineConfig({
       },
     },
     {
+      // A lone Excalidraw scene in preview mode: the canvas page in the
+      // preview iframe, with pins on its elements. `localhost` for the same
+      // reason as live-mode: the agent posts to the origin of its script tag.
+      name: 'preview-mode',
+      testMatch: /\.previewmode\.spec\.ts$/,
+      use: {
+        browserName: 'chromium',
+        baseURL: `http://localhost:${PREVIEW_PORT}`,
+      },
+    },
+    {
       // Perf guardrails against a 300-file / ~9k-line review. Asserts
       // structural budgets (mounted bodies, DOM nodes, longtask TBT), not
       // wall-clock time, so it stays green on slow runners.
@@ -241,5 +254,5 @@ export default defineConfig({
 
   webServer: allFixtureServers
     .filter((s) => ONLY_SERVER === 'all' || s.key === ONLY_SERVER)
-    .map(({ key: _key, ...rest }) => rest),
+    .map(({ key: _key, ...rest }) => ({ ...rest, gracefulShutdown })),
 });

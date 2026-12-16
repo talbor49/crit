@@ -17,7 +17,8 @@ crit/
 │   ├── style.css / style-live.css / theme.css
 │   ├── __tests__/       # Node.js unit tests (node --test)
 │   ├── pierre/          # Vendored @pierre/diffs + Shiki (split ESM, gzip; scripts/build-pierre.mjs)
-│   └── *.min.js         # Vendored markdown-it, DOMPurify, mermaid, diff-match-patch
+│   ├── fonts/excalidraw/ # Excalidraw's fonts for the excalidraw renderer (SHA256SUMS, LICENSES.txt)
+│   └── *.min.js         # Vendored markdown-it, DOMPurify, mermaid, rough.js, perfect-freehand + laser-pointer, diff-match-patch
 ├── integrations/        # Drop-in config files for AI coding tools (claude-code, cursor, aider, …)
 ├── test/                # Test harnesses, E2E, roundtrip docs, shared fixtures
 ├── Makefile
@@ -33,17 +34,18 @@ crit/
 4. **markdown-it for parsing** — chosen because it provides `token.map` (source line mappings per block)
 5. **Block-level splitting** — lists, code blocks, tables, blockquotes split into per-item/per-line/per-row blocks so each source line is independently commentable
 6. **Diff rendering is `@pierre/diffs`** — the review list (git and files mode) is one Pierre `CodeView`: virtualization, sticky headers, Shiki highlighting in a worker pool, word diffs, split/unified, context expansion. Crit supplies the file header, comments/forms as annotations, keyboard focus and jumps. Rendered markdown (Document view) is Crit's line-block document inside a Pierre item. Story chapters use Pierre `FileDiff`. See `docs/frontend-js.md`.
-7. **Comments reference source line numbers** — stored in `~/.crit/reviews/<key>.json` with per-file sections
+7. **Comments reference source line numbers** — stored in `<state>/reviews/<key>/review.json` (the state folder, `userdirs.StateDir`) with per-file sections
 8. **Real-time output** — review file written on every comment change (200ms debounce)
 9. **File watching** — git mode polls `git status --porcelain`; files mode polls mtimes; reloads via SSE
 10. **Localhost by default** — server binds to `127.0.0.1` (no CORS headers needed). Non-loopback `--host` / `CRIT_HOST` / global `host`, or any `public_url`, require `--allow-unauthenticated-network` / `CRIT_ALLOW_UNAUTHENTICATED_NETWORK=1` (Crit has no network auth).
-11. **Two-level config** — `~/.crit.config.json` (global) merged with `.crit.config.json` (project), CLI flags override both. `agent_cmd` and `plan_approve_mode` are global-only (prevents malicious repos from hijacking agent commands or weakening Claude Code permissions)
+11. **Two-level config** — global config (`~/.config/crit/config.json`, legacy `~/.crit.config.json`; resolved by `internal/userdirs`) merged with `.crit.config.json` (project), CLI flags override both. `agent_cmd` and `plan_approve_mode` are global-only (prevents malicious repos from hijacking agent commands or weakening Claude Code permissions)
 12. **Headless CLI comment** — `crit comment` writes directly to the review file without starting the server; SSE notifies any running server
 13. **Comment threading** — comments support nested replies and a `resolved` boolean. Review file schema nests replies inside each comment's `replies` array.
-14. **Centralized review storage** — `~/.crit/reviews/<key>.json` keyed by cwd + branch (git mode) or cwd + args (file mode)
+14. **Centralized review storage** — `<state>/reviews/<key>/` keyed by cwd + branch (git mode) or cwd + args (file mode)
 15. **VCS abstraction** — `vcs.go` defines a backend interface; `git_vcs.go`, `sapling.go`, and `jj.go` are the implementations. Auto-detected, overridable via `--vcs` flag or `vcs` config key. Subcommands not yet threaded through (see TODO at `main.go:1826`).
-16. **Focus mode** — sub-views over the file list: file focus, range focus (`--range A..B`), stacked focus (range layer in a stacked PR). Lives in `focus_*.go` and `/api/focus`.
-17. **LSP integration (Go)** — `internal/lsp` speaks minimal LSP to `gopls` over stdio for hover / go-to-definition / find-references (`/api/lsp/*`, frontend `web/crit-lsp.js`). Lifecycle: **lazy start** (spawned on first LSP request, not daemon start) + **idle shutdown** (killed after 3 min without requests) + killed on daemon shutdown. Each daemon owns its own manager, so N parallel worktree reviews only pin gopls processes for sessions actively being hovered. Positions are UTF-16 (LSP default = JS native — no conversion). Definition/reference peeks only read files under repo root / GOROOT / GOMODCACHE; there is deliberately no general file-read endpoint. Requests are read-only — no edit-producing method is ever sent. Under range/PR focus the diff renders a file at `Focus.HeadSHA` while gopls reads the working tree, so every request goes through `rangeContentMatches`, which compares the bytes and refuses per file when they differ (an empty `{"unavailable":true}` body, not an error, so the frontend's failure breaker doesn't take down the clean files too).
+16. **Pluggable renderers** — `web/crit-renderers.js` registry; two registration kinds: `kind: 'fence'` (by info string, `langs`) and `kind: 'file'` (by glob, `paths`, `<label> / Source` toggle, `viewMode: 'rendered'`). Built-in mermaid (`crit-renderer-mermaid.js`) covers ```` ```mermaid ````, `*.mermaid`, `*.mmd`, and injects `mermaid.min.js` only on the first diagram (not in `index.html`); built-in excalidraw (`crit-renderer-excalidraw.js`) covers ```` ```excalidraw ````, `*.excalidraw`, `*.excalidraw.json`, drawing with `rough.min.js` and `freehand.min.js` (freedraw) in Excalidraw's fonts; a lone scene opens in preview mode as a canvas page (`excalidraw-canvas.html` + `crit-excalidraw-canvas.js`, served by `servePreviewExcalidraw`) where the agent's hover box and pins work per element (`#excalidraw-<id>`) (`web/fonts/excalidraw`, copied from the Excalidraw repo; `SHA256SUMS` + `LICENSES.txt` there), all loaded on first use. New renderers ship in `web/` (no external script loading). See `docs/renderers.md`.
+17. **Focus mode** — sub-views over the file list: file focus, range focus (`--range A..B`), stacked focus (range layer in a stacked PR). Lives in `focus_*.go` and `/api/focus`.
+18. **LSP integration (Go)** — `internal/lsp` speaks minimal LSP to `gopls` over stdio for hover / go-to-definition / find-references (`/api/lsp/*`, frontend `web/crit-lsp.js`). Lifecycle: **lazy start** (spawned on first LSP request, not daemon start) + **idle shutdown** (killed after 3 min without requests) + killed on daemon shutdown. Each daemon owns its own manager, so N parallel worktree reviews only pin gopls processes for sessions actively being hovered. Positions are UTF-16 (LSP default = JS native — no conversion). Definition/reference peeks only read files under repo root / GOROOT / GOMODCACHE; there is deliberately no general file-read endpoint. Requests are read-only — no edit-producing method is ever sent. Under range/PR focus the diff renders a file at `Focus.HeadSHA` while gopls reads the working tree, so every request goes through `rangeContentMatches`, which compares the bytes and refuses per file when they differ (an empty `{"unavailable":true}` body, not an error, so the frontend's failure breaker doesn't take down the clean files too).
 
 <important if="you are writing a plan, design doc, or implementation proposal, or about to commit">
 Do not commit plan files to the repo — keep them as untracked local files (or in `/tmp`). This includes `*-plan.md`, `*-proposal.md`, and other AI-generated design docs. Repo history should contain implementation, not planning artifacts. Exception: test fixtures under `test/` that a test explicitly reads.
@@ -72,14 +74,15 @@ crit                          # Review git changes (starts daemon, blocks for fe
 crit <file|dir> [...]         # Review specific files or directories (falls through to runReview)
 crit review [...]             # Explicit review invocation (same as default)
 crit live <url>               # Review a running web app in live mode (also: crit <url>)
-crit preview <file.html>      # Review a local HTML file in preview mode (also: crit <file.html>)
+crit preview <file.html>      # Review a local HTML file in preview mode (also: crit <file.html>); an Excalidraw scene (crit <file.excalidraw>) previews as a canvas
 crit stop [--all]             # Stop daemon for current directory; --all stops every daemon
 crit status [--json]          # Show review file path, daemon status, comment stats
-crit resume [--list | <id>]   # Pick a stored review to reopen (interactive list of ~/.crit/reviews)
-crit cleanup [--days N] [--force]  # Delete stale review files from ~/.crit/reviews/
+crit resume [--list | <id>]   # Pick a stored review to reopen (interactive list of every state folder's reviews/)
+crit cleanup [--days N] [--force]  # Delete stale review files from every state folder's reviews/
+crit migrate-xdg [--dry-run]       # Move ~/.crit.config.json and ~/.crit/ to the XDG folders (transitional)
 crit pull [pr-number]         # Fetch GitHub PR comments into the review file
-crit push [--dry-run] [--event <type>] [-m <msg>] [pr]  # Post review comments as a GitHub PR review
-crit pr <num|url>             # Thin shim — forwards to `crit review --pr <n>`
+crit push [--dry-run] [--event <type>] [-m <msg>] [--commit <sha>] [pr]  # Post review comments as a GitHub PR review
+crit pr [num|url]             # Thin shim — forwards to `crit review --pr <n>`; no arg = PR for current branch
 crit comment <path>:<line[-end]> <body>         # Add a comment (no server needed)
 crit comment --selector <css> [--route <path>] <body>  # Pin a DOM element (live or HTML preview)
 crit comment --reply-to <id> [--resolve] <body> # Reply to a comment
@@ -97,26 +100,31 @@ crit help | --help | -h       # Show help
 ```
 </important>
 
-<important if="you are working with config files (~/.crit.config.json or .crit.config.json) or adding a config key">
+<important if="you are working with config files (the global config or .crit.config.json) or adding a config key">
 
 Two-level JSON config files, merged (project overrides global):
 
-- **Global**: `~/.crit.config.json` — user-wide defaults
+User-level paths (global config, `prompts/`, `hooks/`, `custom.css`, and the state root holding `sessions/`, `reviews/`, `plans/`, `plan-sessions.json`, `stats.json`, `exports/`) are resolved only through `internal/userdirs`: XDG location if it exists, else the legacy `~/.crit.config.json` / `~/.crit/` one if it exists, else legacy on an existing install and XDG (`$XDG_CONFIG_HOME/crit`, `$XDG_STATE_HOME/crit`) on a fresh one. Never join `".crit"` onto the home directory directly. `testutil.SetHome` seeds `~/.crit` so tests see the legacy layout; use `testutil.SetFreshHome` for XDG cases.
+
+- **Global**: `~/.config/crit/config.json` (legacy `~/.crit.config.json`) — user-wide defaults
 - **Project**: `.crit.config.json` in repo root — per-project overrides
 
-Config keys: `port`, `host`, `no_open`, `quiet`, `output`, `author`, `base_branch`, `ignore_patterns`, `auto_viewed_patterns`, `default_markdown_view`, `agent_cmd`, `plan_approve_mode`, `cleanup_on_approve`, `notify_on_round_ready`, `disable_stats`, `no_update_check`, `no_integration_check`, `vcs`, `live_cookie`, `live_cookie_file`, `live_cdp_url`, `close_on_approve_after_ms`, `stale_review_days`, `lsp`.
+Config keys: `port`, `host`, `no_open`, `quiet`, `output`, `author`, `base_branch`, `ignore_patterns`, `auto_viewed_patterns`, `default_markdown_view`, `agent_cmd`, `plan_approve_mode`, `cleanup_on_approve`, `notify_on_round_ready`, `disable_stats`, `no_update_check`, `no_integration_check`, `vcs`, `live_cookie`, `live_cookie_file`, `live_cdp_url`, `close_on_approve_after_ms`, `stale_review_days`, `remote_images`, `languages`, `lsp`.
 
+- `port` is a number or a `"first-last"` range string (also accepted by `--port` and `CRIT_PORT`); with a range the daemon binds the first free port, and live mode binds the first free pair N, N+1 inside the range
 - `base_branch` overrides auto-detected default branch (used as diff base in git mode, and by `crit pull`/`crit push`/`crit comment`)
 - `author` falls back to the configured VCS user name if not set
-- `agent_cmd`, `plan_approve_mode`, `close_on_approve_after_ms`, and `stale_review_days` are **global config only**; project-level config cannot override (security — prevents malicious repos from hijacking the agent command, weakening Claude Code permissions, forcing a reviewer's tab to auto-close, or shortening review retention for every project)
+- `agent_cmd`, `plan_approve_mode`, `close_on_approve_after_ms`, `stale_review_days`, and `remote_images` are **global config only**; project-level config cannot override (security — prevents malicious repos from hijacking the agent command, weakening Claude Code permissions, forcing a reviewer's tab to auto-close, shortening review retention for every project, or making the reviewer's browser fetch agent-chosen URLs)
 - `close_on_approve_after_ms` (default: unset/disabled) — auto-close the review tab N ms after Approve with no unresolved comments; negative values are treated as unset. Not included in `crit config --generate` scaffolding.
 - `cleanup_on_approve` (default: `true`) — auto-delete review file when reviewer approves with no unresolved comments
 - `stale_review_days` (default: `14`) — age in days after which the background sweep started by `crit review` / `crit plan` deletes an untouched review; unset or non-positive values use the default. Not included in `crit config --generate` scaffolding.
 - `notify_on_round_ready` (default: `false`) — opt in to a desktop notification when a review round becomes ready for the human. On macOS, install `terminal-notifier` so the notification's click action opens the review URL; without it, clicking falls back to AppleScript `display notification`, which macOS attributes to Script Editor instead of the browser
-- `disable_stats` (default: `false`) — disable session stats recording to `~/.crit/stats.json`
+- `remote_images` (default: `[]`) — hosts whose http(s) images and media the review page loads without a click (`"img.shields.io"`, `"*.example.com"` = subdomains only, `"*"` = any). Goes into the page CSP (`img-src`/`media-src`, `internal/server/csp.go`) and into index.html's `crit-remote-images` meta tag for `web/crit-remote-images.js`. Invalid entries are dropped with a stderr warning; a project-level value is ignored with a warning.
+- `disable_stats` (default: `false`) — disable session stats recording to `<state>/stats.json`
 - `ignore_patterns` are unioned (global + project both apply); types: `*.ext`, `dir/`, `exact.file`, `path/*.ext`
 - `auto_viewed_patterns` are unioned (global + project both apply); matched client-side against file paths and applied once per launch to auto-mark matching files viewed (collapsed). No runtime default (empty). Plumbed through `/api/config` only — Go does no glob matching.
 - `default_markdown_view` (`"diff"` | `"document"`, default unset = diff in git mode) — initial view for markdown files (Document/Diff toggle) in git mode. Project **overrides** global (scalar, not unioned). Invalid values are ignored with a stderr warning. No CLI flag. Plumbed through `/api/config` only.
+- `languages` (object, default `{}`) — file pattern → review language: `"markdown"` (or `"md"`) sets `file_type: "markdown"`, `"text"` (or `plaintext`/`txt`/`plain`) turns highlighting off, `"auto"` keeps detection (lets a project undo a global rule), anything else is a Shiki grammar name sent to the frontend as the file's `lang` (wins over Pierre's detection and `LANGUAGE_OVERRIDES`). Unioned, project wins per pattern. Patterns match case-insensitively; the most specific match wins (an exact name or directory over any glob, then the longest pattern). Compiled in `ResolveDaemonCLIConfig` against `web/pierre/languages.json` (written by `scripts/build-pierre.mjs`): an unknown name is a startup error. Applied by `Session.SetLanguages` before the session is served; every `detectFileType` call takes the rules. Applies to git and files modes only (live/preview sessions return before `SetLanguages`, though the config is still validated). Patterns match repo-relative paths; a malformed glob is a startup error.
 - `vcs` selects backend: `"git"` (default), `"sl"` (sapling), or `"jj"` (Jujutsu)
 - `lsp` (default: `true`) — gopls-backed hover / go-to-definition / find-references for Go diffs. Mergeable from project config: the spawned binary name is fixed, so a repo cannot hijack the command. Inert unless `gopls` is on PATH.
 - `live_cookie` / `live_cookie_file` forward session cookies to the upstream app in live mode (global or project; prefer gitignored `live_cookie_file` e.g. `.crit/live-cookies.txt`). CLI: `crit live --cookie`, `--cookie-file`
@@ -133,6 +141,7 @@ Requires `gh` CLI installed and authenticated.
 - `crit push --dry-run` shows what would be posted without creating the review
 - `crit push --event approve` submits an approval; `--event request-changes` requests changes (default: `comment`)
 - `crit push -m 'message'` adds a review-level body message
+- `crit push --commit <sha>` pins the review to the commit that was reviewed; accepts anything `git rev-parse` resolves. In CI pass the PR/MR head SHA (`${{ github.event.pull_request.head.sha }}`; GitLab `$CI_MERGE_REQUEST_SOURCE_BRANCH_SHA` in merged results pipelines, `$CI_COMMIT_SHA` otherwise): in a GitHub `pull_request` run `HEAD` / `$GITHUB_SHA` is a merge commit outside the PR. GitHub: the pin must be one of the PR's commits (checked up front), and the review, approval included, is recorded on it via `commit_id`. GitLab: notes are positioned on that MR version, and `--event approve` is refused unless the pin is still the MR head
 - PR number auto-detected from current branch, or pass explicitly: `crit pull 42`
 - `crit pull` dedups imported GitHub PR comments by GitHubID (preferred) or author+lines+body via `mergeGHComments`/`mergeGHCommentsScoped` — repeated pulls must not create duplicates.
 </important>
@@ -158,17 +167,19 @@ Ten Playwright projects. Test naming convention determines which project runs wh
 | Project | Port | Fixture | Test glob |
 | --- | --- | --- | --- |
 | `git-mode` | 3123 | `setup-fixtures.sh` (git repo + feature branch) | `*.spec.ts` (excludes other suffixes) |
-| `mobile` | 3123 | `setup-fixtures.sh` (reuses git-mode fixture) at 375x812, `hasTouch: true` | `*.mobile.spec.ts` |
+| `mobile` | 3123 (3131 under `run.sh`) | `setup-fixtures.sh` (reuses a git-mode fixture) at 375x812, `hasTouch: true` | `*.mobile.spec.ts` |
 | `file-mode` | 3124 | `setup-fixtures-filemode.sh` (plain files, no git) | `*.filemode.spec.ts` |
 | `single-file-mode` | 3125 | `setup-fixtures-singlefile.sh` (one markdown file) | `*.singlefile.spec.ts` |
-| `no-git-mode` | 3126 | `setup-fixtures-nogit.sh` (file mode without git) | `*.nogit.spec.ts` |
 | `multi-file-mode` | 3127 | `setup-fixtures-multifile.sh` (code + markdown files) | `*.multifile.spec.ts` |
 | `range-mode` | 3128 | `setup-fixtures-range-mode.sh` (`--range A..B` stacked git) | `*.rangemode.spec.ts` |
 | `live-mode` | 3129 | `setup-fixtures-livemode.sh` (Go upstream + crit live) | `*.livemode.spec.ts` |
+| `preview-mode` | 3126 | `setup-fixtures-preview.sh` (a lone Excalidraw scene, opened as a canvas) | `*.previewmode.spec.ts` |
 | `perf` | 3134 | `setup-fixtures-perf.sh` (300 files + large markdown) | `*.perf.spec.ts` |
 | `huge` | 3136 | `setup-fixtures-huge.sh` (~2,500 files; document taller than 2^22px) | `*.huge.spec.ts` |
 
-The `mobile` project shares the git-mode fixture port. In `run.sh` it runs strictly after `git-mode` finishes so the two don't race on shared comment state (both projects `DELETE /api/comments` in `beforeEach`).
+The `mobile` project shares a git-mode fixture. `run.sh` runs git-mode as two shards on two fixtures (3123, 3131) and starts mobile on the 3131 fixture only after git shard 2/2 finishes, so the two never race on shared comment state (both `DELETE /api/comments` in `beforeEach`).
+
+`run.sh` starts each project as soon as its own fixture answers `/api/session` (it fails fast if a fixture exits or isn't ready within `E2E_READY_TIMEOUT`, default 300s). Fixture scripts must use the `lib.sh` lifecycle helpers — `e2e_cleanup_install`, `e2e_cleanup_add <tmp dirs>`, `e2e_spawn` for helper servers, `e2e_serve "$CRIT_BIN" _serve …` instead of `exec` — so a SIGTERM from `run.sh`/Playwright stops crit and deletes the temp dirs. `e2e_export_fake_home` also sets `CRIT_NO_INTEGRATION_CHECK=1` and `CRIT_NO_UPDATE_CHECK=1`. Each `run.sh` project writes its screenshots and traces to `test-results/<name>/` (`git-1`, `mobile`, …), and `run.sh` merges their `.last-run.json` files so `make e2e-failed` reruns every failure. Generate fixture files with shell builtins or one `awk`, never a process per file (Git Bash on Windows makes each spawn ~20-50x slower). `perf` and `huge` fail on CI when a test only passes on retry (`failOnFlakyTests`).
 
 CI runs E2E on PRs via `.github/workflows/test.yml`; a separate `coverage.yml` uploads unit coverage on push to `main`. Failed test artifacts are uploaded.
 
@@ -217,6 +228,7 @@ Session-scoped:
 - `GET|POST /api/base-branch` — read/update active base branch
 - `GET  /api/commits` — list commits between base ref and HEAD (git mode only)
 - `GET  /api/files/list` — list session files (lighter than `/api/session`)
+- `GET  /api/files/comments` — every file's visible comments keyed by path (`?round=N` in files mode); one request instead of one per file
 - `GET|POST /api/comments` — list/add review-level comments
 - `PUT|DELETE /api/review-comment/{id}` (and `/replies[/{rid}]`, `/resolve`) — review-comment CRUD
 
@@ -224,28 +236,32 @@ File-scoped (require `?path=X`):
 
 - `GET  /api/file?path=X` — file content + metadata
 - `GET  /api/file/diff?path=X` — diff hunks (git diff for code; inter-round diff for markdown)
-- `GET|POST /api/file/comments?path=X` — list/add comments (10MB body limit on POST)
+- `GET|POST /api/file/comments?path=X` — list/add comments (10MB body limit on POST); a line comment with a stale `file_hash` returns 409
 - `PUT|DELETE /api/comment/{id}?path=X` — update or delete (10MB body limit on PUT)
 - `POST|PUT|DELETE /api/comment/{id}/replies[/{rid}]?path=X` — reply CRUD
 - `PUT /api/comment/{id}/resolve?path=X` — set resolved state
 
-Static: `GET /files/<path>` — serve files from repo root (path traversal protected). `GET /` — embedded frontend assets.
+Static: `GET /files/<path>` — serve files from repo root (path traversal protected). `GET /custom.css` — the user's `custom.css` (`userdirs.CustomCSS`; 204 when absent or unusable). `GET /` — embedded frontend assets.
 </important>
 
 <important if="you are modifying server security, request handling, or path-validation logic">
 
 - Server binds to `127.0.0.1` by default. Non-loopback listen or any `public_url` refuses to start unless `--allow-unauthenticated-network` / `CRIT_ALLOW_UNAUTHENTICATED_NETWORK=1` is set (CLI/env only — never project config). Prefer SSH `-L`, Tailscale Serve to loopback, or Docker `-p 127.0.0.1:port:port`.
 - State-changing requests (POST/PUT/PATCH/DELETE) with a `Sec-Fetch-Site` header must be `same-origin`. Missing header is allowed (CLI/curl/agent). `cross-site` is rejected — CSRF defense against malicious pages posting to loopback. Complements `checkHost` (DNS-rebinding); does not authenticate network clients.
-- `/files/` validates paths, blocks `..` traversal, verifies resolved path stays within repo root
+- `/files/` validates paths, blocks `..` traversal, verifies resolved path stays within repo root, and sends `Content-Security-Policy: sandbox` (no scripts, opaque origin) + `nosniff`: the review page only loads it as `<img>`, and a repo HTML/SVG opened there directly must not run on the daemon origin
+- The live/preview redirect notice ("Open in real browser") opens only http(s) URLs on another origin (`openableURL` in `live-mode.redirect-notice.js`): the URL comes from the untrusted framed page, and the chrome opens it unsandboxed
 - Body size: 10MB for comments via `http.MaxBytesReader`
 - HTTP server: `ReadTimeout: 15s`, `IdleTimeout: 60s` (no `WriteTimeout` — SSE needs open connections)
 - Comment renderer uses `html: true` then DOMPurify with a pinned GitHub-compatible allowlist (`web/comment-html.js`) before `innerHTML` — never trust raw comment HTML
-- Document renderer uses `html: true` intentionally (reviewing local files)
+- Review page shells (`/`, `/index.html`, `/live`, `/preview`, `/themes`, `/themes.html`) go through `serveShell` (`internal/server/csp.go`), which sends a Content-Security-Policy: `script-src 'self' 'wasm-unsafe-eval'` plus a hash of each inline `<script>` (computed per response, so editing an inline script needs no hash update; inline event handlers would break), `connect-src 'self'`, `form-action 'self'`, `frame-src 'self' http: https:` (live mode's frame navigates wherever the framed app goes), `frame-ancestors 'self'`, and `img-src`/`media-src` limited to `'self' data: blob:` plus `remote_images`; it also sends `X-DNS-Prefetch-Control: off` so link hostnames aren't resolved on render. The live proxy's pages are outside this policy. `/preview-content` (the previewed HTML and its sibling files) is untrusted and shares the daemon's host:port, so every response there carries its own `Content-Security-Policy: sandbox allow-scripts …` without `allow-same-origin` (`previewContentCSP`, `preview_handlers.go`), and the preview iframe gets the same `sandbox` attribute: the previewed page has an opaque origin, so it cannot read or write `/api/*` or touch the review page, and talks to the chrome by postMessage only (the chrome accepts origin `"null"` from its own iframe's window). Sibling paths refuse hidden files (`.env`, `.git/`) and resolve symlinks before the containment check. Code in that frame cannot use cookies or Web Storage (the Excalidraw canvas gets its theme from the server and carries its view in `window.name`), and its CORS loads from the daemon need `Access-Control-Allow-Origin: *` (agent scripts, `agent-marker.css`, `/fonts/`). `security.previewmode.spec.ts` covers this. Rendered HTML must pass `window.crit.remoteImages.rewriteHtml` before `innerHTML` so blocked remote images show a click-to-load placeholder instead of a CSP-blocked broken image; a click loads the image in a sandboxed iframe from `GET /remote-image?src=` (its own strict CSP). Never add an outside origin to `connect-src` or `img-src`: content on this page may be written by an agent, and any request it can trigger is a way to send data out
+- Document renderer uses `html: true` so raw HTML in Markdown still renders, but `web/document-html.js` runs html_block tokens and inline runs with html_inline through DOMPurify (default profile, no `<style>`/`<form>`/`style=`). Word-diff HTML is spliced in as a string after that, so `app.js` cleans it again with `sanitizeRendered` (keeps crit's own inline styles). A reviewed file is untrusted: it must not run script in the daemon origin
 </important>
 
 <important if="you are modifying web/ — app.js, style.css, theme.css, or index.html">
 
 Frontend split: `index.html` (HTML shell), `app.js` (all logic), `style.css` (layout/components), `theme.css` (theme variables).
+
+User stylesheet: `custom.css` in the global config folder (`config.CustomCSSPath()`) is served at `GET /custom.css` and linked as `<link id="critCustomCSS">`, which must stay the last stylesheet in `index.html` and `themes.html` (the live bootstrap inserts `style-live.css` before it). The Settings "Custom CSS" card reads `custom_css_path` / `custom_css_exists` from `/api/config`; the "Use custom CSS" switch (`customCSS` setting) disables the link via `crit-theme-palette.js`. `data-crit-mode` (`light` | `dark`) on `<html>` is for user stylesheets, so keep it and the `--crit-*` variables stable.
 
 ### Multi-file state model
 
@@ -309,7 +325,7 @@ When the agent runs `crit` again (or calls `POST /api/round-complete`):
 - Diff toggle for markdown shows inter-round changes
 </important>
 
-<important if="you are modifying daemon spawning, session lookup, or ~/.crit/sessions/">
+<important if="you are modifying daemon spawning, session lookup, or <state>/sessions/">
 
 `crit` manages a background daemon for seamless multi-round reviews:
 
@@ -329,17 +345,17 @@ The daemon signals readiness (via OS pipe) as soon as the HTTP port is bound, bu
 
 ### Session registry
 
-Daemon state in `~/.crit/sessions/`, one file per session.
+Daemon state in `<state>/sessions/` (the state folder, `userdirs.StateDir`), one file per session. New daemons register in the current state folder; lookups (`FindAliveSession`, `ListAllSessions`, `crit stop`, `crit cleanup`) read every state folder (`userdirs.StateDirs`), since a daemon started with another `XDG_STATE_HOME` registers elsewhere.
 - Git mode (no args): `sha256(cwd + "\0" + branch)[:12]`
 - File mode (args present): `sha256(cwd + "\0" + args...)[:12]` (branch excluded — file reviews aren't branch-dependent)
 
-Session file: `{"pid", "port", "cwd", "args", "branch", "review_path", "started_at"}`. Review data lives at `~/.crit/reviews/<key>.json` (same key).
+Session file: `{"pid", "port", "cwd", "args", "branch", "review_path", "started_at"}`. Review data lives at `<state>/reviews/<key>/` (same key).
 
 `crit _serve` runs the server in foreground (used by daemon spawning, not user-facing).
 
 ### Resuming a dead session
 
-The session file is deleted as soon as its daemon dies, so a stopped session can only be found through its review folder. `review.json` therefore records `cwd` alongside `cli_args`: the session key is a hash of the cwd, so the directory cannot be recovered from the key. `crit resume` lists the folders under `~/.crit/reviews/` and hands the chosen key to `crit --session <id>`, which rebuilds the `_serve` argv (`daemonArgsForReconnect`) and respawns the daemon in the recorded directory via `StartDaemonInDir`. Reviews written before the `cwd` field existed resume in the current directory, as they always did.
+The session file is deleted as soon as its daemon dies, so a stopped session can only be found through its review folder. `review.json` therefore records `cwd` alongside `cli_args`: the session key is a hash of the cwd, so the directory cannot be recovered from the key. `crit resume` lists the folders under every state folder's `reviews/` and hands the chosen key to `crit --session <id>`, which rebuilds the `_serve` argv (`daemonArgsForReconnect`) and respawns the daemon in the recorded directory via `StartDaemonInDir`. Reviews written before the `cwd` field existed resume in the current directory, as they always did.
 </important>
 
 <important if="you are reviewing code or evaluating audit findings for this project">

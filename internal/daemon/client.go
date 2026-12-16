@@ -6,8 +6,11 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"time"
+
+	"github.com/tomasz-tomczyk/crit/internal/prompt"
 )
 
 type daemonInitializationError struct {
@@ -34,6 +37,8 @@ func RunReviewClient(entry SessionEntry, sessionKey string, quiet bool) (approve
 		fmt.Fprintf(os.Stderr, "Error: %s\n", daemonInitError(body))
 		os.Exit(1)
 	}
+
+	printPromptProblems(body)
 
 	resp, err := client.Post(entry.ConnURL()+"/api/review-cycle", "application/json", nil)
 	if err != nil {
@@ -73,8 +78,10 @@ func RunReviewClient(entry SessionEntry, sessionKey string, quiet bool) (approve
 }
 
 // RunReviewClientRaw is like RunReviewClient but returns (approved, prompt)
-// without writing to stdout — used by plan hooks.
-func RunReviewClientRaw(entry SessionEntry, sessionKey string) (approved bool, prompt string) {
+// without writing to stdout — used by plan hooks. planHook (plan_mode or codex)
+// tells the daemon how the agent starts the next round, so the prompt says that
+// instead of `crit plan --name`.
+func RunReviewClientRaw(entry SessionEntry, sessionKey, planHook string) (approved bool, prompt string) {
 	client := &http.Client{Timeout: 24 * time.Hour}
 
 	statusCode, body, err := waitForDaemonReady(client, entry.Host, entry.Port, sessionKey, entry.StartedAt)
@@ -92,7 +99,9 @@ func RunReviewClientRaw(entry SessionEntry, sessionKey string) (approved bool, p
 		return false, "crit daemon failed to initialize: " + message
 	}
 
-	resp, err := client.Post(entry.ConnURL()+"/api/review-cycle", "application/json", nil)
+	printPromptProblems(body)
+
+	resp, err := client.Post(entry.ConnURL()+"/api/review-cycle?plan_hook="+url.QueryEscape(planHook), "application/json", nil)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "crit plan-hook: could not reach daemon: %v\n", err)
 		return false, "crit daemon became unreachable before review was finished."
@@ -121,6 +130,10 @@ func RunReviewClientRaw(entry SessionEntry, sessionKey string) (approved bool, p
 	return result.Approved, result.Prompt
 }
 
+// readinessPollInterval is the delay between /api/session polls while the
+// daemon is still initializing (503); tests shorten it.
+var readinessPollInterval = 500 * time.Millisecond
+
 func waitForDaemonReady(client *http.Client, host string, port int, sessionKey, daemonGeneration string) (statusCode int, body []byte, err error) {
 	connHost := host
 	if connHost == "" {
@@ -129,7 +142,7 @@ func waitForDaemonReady(client *http.Client, host string, port int, sessionKey, 
 	base := fmt.Sprintf("http://%s:%d", connHost, port)
 	deadline := time.Now().Add(5 * time.Minute)
 	for {
-		resp, reqErr := client.Get(base + "/api/session")
+		resp, reqErr := client.Get(base + "/api/session?check_prompts=1")
 		if reqErr != nil {
 			if sessionKey != "" {
 				if msg := ReadDaemonFailure(sessionKey, daemonGeneration); msg != "" {
@@ -149,7 +162,19 @@ func waitForDaemonReady(client *http.Client, host string, port int, sessionKey, 
 		if time.Now().After(deadline) {
 			return 0, nil, fmt.Errorf("daemon did not become ready within 5 minutes")
 		}
-		time.Sleep(500 * time.Millisecond)
+		time.Sleep(readinessPollInterval)
+	}
+}
+
+func printPromptProblems(body []byte) {
+	var ready struct {
+		PromptProblems []prompt.Problem `json:"prompt_problems"`
+	}
+	if err := json.Unmarshal(body, &ready); err != nil {
+		return
+	}
+	for _, problem := range ready.PromptProblems {
+		fmt.Fprintf(os.Stderr, "Warning: finish prompt %s\n", problem)
 	}
 }
 

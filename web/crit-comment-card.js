@@ -172,6 +172,7 @@
     bodyEl.innerHTML = commentMd
       ? commentMd.render(renderedBody, filePath ? buildCommentEnv(comment, filePath) : undefined)
       : (renderedBody || '');
+    if (typeof window !== 'undefined') window.crit.shared.applyAutoTextDirection(bodyEl);
     if (typeof deps.linkifyDom === 'function') deps.linkifyDom(bodyEl);
 
     card.appendChild(header);

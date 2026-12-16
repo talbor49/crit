@@ -1,9 +1,11 @@
 package vcs
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
+	"sort"
 	"strings"
 	"testing"
 
@@ -11,11 +13,12 @@ import (
 )
 
 func TestParseNameStatus(t *testing.T) {
-	input := "M\tserver.go\nA\tnew.go\nD\told.go\nR100\told_name.go\tnew_name.go"
+	input := "M\x00server.go\x00A\x00new.go\x00D\x00old.go\x00R100\x00old_name.go\x00new_name.go\x00" +
+		"C75\x00src.go\x00copy.go\x00M\x00after.go\x00"
 	changes := parseNameStatus(input)
 
-	if len(changes) != 4 {
-		t.Fatalf("expected 4 changes, got %d", len(changes))
+	if len(changes) != 6 {
+		t.Fatalf("expected 6 changes, got %d", len(changes))
 	}
 	if changes[0].Path != "server.go" || changes[0].Status != "modified" {
 		t.Errorf("changes[0] = %+v", changes[0])
@@ -28,6 +31,30 @@ func TestParseNameStatus(t *testing.T) {
 	}
 	if changes[3].Path != "new_name.go" || changes[3].OldPath != "old_name.go" || changes[3].Status != "renamed" {
 		t.Errorf("changes[3] = %+v", changes[3])
+	}
+	if changes[4].Path != "copy.go" || changes[4].OldPath != "" || changes[4].Status != "added" {
+		t.Errorf("changes[4] = %+v", changes[4])
+	}
+	// The copy's second path must not shift the records that follow it.
+	if changes[5].Path != "after.go" || changes[5].Status != "modified" {
+		t.Errorf("changes[5] = %+v", changes[5])
+	}
+}
+
+func TestParseNumstatOutput(t *testing.T) {
+	// -z records: a rename has an empty path, then the old and new paths;
+	// the old path's tabs must not be read as a record of their own.
+	out := "3\t1\tmain.go\x00-\t-\timage.png\x00" +
+		"2\t0\t\x00dir/a\tb\tc.md\x00dir/new.md\x00" +
+		"1\t1\twith\ttab.md\x00"
+	want := map[string]NumstatEntry{
+		"main.go":      {Additions: 3, Deletions: 1},
+		"image.png":    {},
+		"dir/new.md":   {Additions: 2},
+		"with\ttab.md": {Additions: 1, Deletions: 1},
+	}
+	if got := parseNumstatOutput([]byte(out)); !reflect.DeepEqual(got, want) {
+		t.Errorf("got %+v, want %+v", got, want)
 	}
 }
 
@@ -755,6 +782,21 @@ func TestDefaultBaseRef_PrefersOrigin(t *testing.T) {
 	defer SetDefaultBranchOverride("")
 	if got := DefaultBaseRef(); got != "custom" {
 		t.Errorf("with override: DefaultBaseRef() = %q, want %q", got, "custom")
+	}
+}
+
+func TestDefaultBaseRef_OriginBranchWithSlash(t *testing.T) {
+	ClearGitEnvForTest(t)
+	dir := testutil.InitTestRepo(t)
+	t.Chdir(dir)
+	ResetDefaultBranchOnceForTest()
+	t.Cleanup(ResetDefaultBranchOnceForTest)
+
+	testutil.Git(t, dir, "update-ref", "refs/remotes/origin/release/stable", "HEAD")
+	testutil.Git(t, dir, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/release/stable")
+
+	if got, want := DefaultBaseRef(), "origin/release/stable"; got != want {
+		t.Fatalf("DefaultBaseRef() = %q, want %q", got, want)
 	}
 }
 
@@ -1816,4 +1858,194 @@ func TestFileDiffForCommit_FileNotInCommit(t *testing.T) {
 	if len(hunks) != 0 {
 		t.Errorf("expected 0 hunks for file not in commit, got %d", len(hunks))
 	}
+}
+
+// Without -z, git C-quotes paths with non-ASCII bytes ("d\303\251but.md"), so
+// every listing that reads paths from git must ask for them verbatim.
+func TestPathListings_NonASCIIPaths(t *testing.T) {
+	dir := testutil.InitTestRepo(t)
+	t.Chdir(dir)
+
+	testutil.WriteFile(t, filepath.Join(dir, "début.md"), "a\n")
+	testutil.WriteFile(t, filepath.Join(dir, "réflexion/vérification.md"), "a\nb\nc\n")
+	testutil.Git(t, dir, "add", ".")
+	testutil.Git(t, dir, "commit", "-m", "accented paths")
+	base := testutil.Git(t, dir, "rev-parse", "HEAD")
+
+	testutil.Git(t, dir, "checkout", "-b", "feature/accents")
+	testutil.WriteFile(t, filepath.Join(dir, "début.md"), "a\nb\n")
+	testutil.Git(t, dir, "mv", "réflexion/vérification.md", "réflexion/vérifié.md")
+	testutil.Git(t, dir, "commit", "-am", "edit and rename")
+	head := testutil.Git(t, dir, "rev-parse", "HEAD")
+	testutil.WriteFile(t, filepath.Join(dir, "à-lire.md"), "new\n")
+
+	edited := FileChange{Path: "début.md", Status: "modified"}
+	renamed := FileChange{Path: "réflexion/vérifié.md", OldPath: "réflexion/vérification.md", Status: "renamed"}
+	untracked := FileChange{Path: "à-lire.md", Status: "untracked"}
+	tests := []struct {
+		name string
+		list func() ([]FileChange, error)
+		want []FileChange
+	}{
+		{"branch", func() ([]FileChange, error) { return changedFilesBranch(base) }, []FileChange{edited, renamed}},
+		{"between SHAs", func() ([]FileChange, error) { return ChangedFilesBetweenSHAs(base, head, dir) }, []FileChange{edited, renamed}},
+		{"base to working tree", func() ([]FileChange, error) { return changedFilesFromBase(base) }, []FileChange{edited, renamed, untracked}},
+		// diff-tree is plumbing: no rename detection unless asked.
+		{"commit", func() ([]FileChange, error) { return ChangedFilesForCommit(head, dir) }, []FileChange{
+			edited,
+			{Path: "réflexion/vérification.md", Status: "deleted"},
+			{Path: "réflexion/vérifié.md", Status: "added"},
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := tt.list()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(got, tt.want) {
+				t.Errorf("got %+v, want %+v", got, tt.want)
+			}
+		})
+	}
+
+	stats, err := DiffNumstatDir(base, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s, ok := stats["début.md"]; !ok || s.Additions != 1 || s.Deletions != 0 {
+		t.Errorf("numstat début.md = %+v (found %v), want +1/-0; stats = %+v", s, ok, stats)
+	}
+	if _, ok := stats["réflexion/vérifié.md"]; !ok {
+		t.Errorf("numstat missing the renamed file; stats = %+v", stats)
+	}
+
+	files, err := AllTrackedFiles(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	listed := map[string]bool{}
+	for _, f := range files {
+		listed[f] = true
+	}
+	for _, want := range []string{"début.md", "réflexion/vérifié.md", "à-lire.md"} {
+		if !listed[want] {
+			t.Errorf("AllTrackedFiles missing %q: %q", want, files)
+		}
+	}
+
+	if got := fileStatusInRepo("réflexion/vérifié.md", dir, base); got != "added" {
+		t.Errorf("fileStatusInRepo = %q, want added", got)
+	}
+}
+
+func TestCommitLogBody(t *testing.T) {
+	dir := testutil.InitTestRepo(t)
+	baseRef := testutil.Git(t, dir, "rev-parse", "HEAD")
+	testutil.Git(t, dir, "checkout", "-b", "feature/bodies")
+
+	cases := []struct {
+		name    string
+		args    []string
+		subject string
+		body    string
+	}{
+		{"subject only", []string{"-m", "subject only"}, "subject only", ""},
+		{"multi-paragraph body", []string{"-m", "with body", "-m", "first para\nwrapped line\n\nsecond para"}, "with body", "first para\nwrapped line\n\nsecond para"},
+		{"indented first line", []string{"-m", "indented", "-m", "    code line\nplain"}, "indented", "    code line\nplain"},
+	}
+	for i, tc := range cases {
+		name := fmt.Sprintf("f%d.txt", i)
+		testutil.WriteFile(t, filepath.Join(dir, name), tc.name+"\n")
+		testutil.Git(t, dir, "add", name)
+		testutil.Git(t, dir, append([]string{"commit"}, tc.args...)...)
+	}
+
+	commits, err := CommitLog(baseRef, "", dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(commits) != len(cases) {
+		t.Fatalf("got %d commits, want %d", len(commits), len(cases))
+	}
+	for i, tc := range cases {
+		c := commits[len(cases)-1-i] // newest first
+		t.Run(tc.name, func(t *testing.T) {
+			if c.Message != tc.subject {
+				t.Errorf("Message = %q, want %q", c.Message, tc.subject)
+			}
+			if c.Body != tc.body {
+				t.Errorf("Body = %q, want %q", c.Body, tc.body)
+			}
+			if c.Author == "" || c.Date == "" || len(c.SHA) != 40 {
+				t.Errorf("fields shifted: %+v", c)
+			}
+		})
+	}
+}
+
+func TestSplitGitDiffByFile(t *testing.T) {
+	hunk := []string{"@@ -1 +1 @@", "-old", "+new"}
+	chunk := func(header string, lines ...string) string {
+		return strings.Join(append(append([]string{header}, lines...), hunk...), "\n")
+	}
+	tests := []struct {
+		name string
+		in   string
+		want []string // paths expected as keys
+	}{
+		{"modified", chunk("diff --git a/x.go b/x.go", "index 1..2 100644", "--- a/x.go", "+++ b/x.go"), []string{"x.go"}},
+		{"added", chunk("diff --git a/n.go b/n.go", "new file mode 100644", "--- /dev/null", "+++ b/n.go"), []string{"n.go"}},
+		{"deleted", chunk("diff --git a/d.go b/d.go", "deleted file mode 100644", "--- a/d.go", "+++ /dev/null"), []string{"d.go"}},
+		{"renamed with changes", chunk("diff --git a/old.go b/new.go", "rename from old.go", "rename to new.go", "--- a/old.go", "+++ b/new.go"), []string{"new.go"}},
+		{"rename without changes is dropped", "diff --git a/old.go b/new.go\nrename from old.go\nrename to new.go\n", nil},
+		{"binary", "diff --git a/img.png b/img.png\nindex 1..2 100644\nBinary files a/img.png and b/img.png differ\n", []string{"img.png"}},
+		{"path containing ' b/'", chunk("diff --git a/x b/y.go b/x b/y.go", "--- a/x b/y.go", "+++ b/x b/y.go"), []string{"x b/y.go"}},
+		{"mode-only with ' b/' in path", "diff --git a/x b/y.sh b/x b/y.sh\nold mode 100644\nnew mode 100755\n", []string{"x b/y.sh"}},
+		{"quoted path", chunk(`diff --git "a/caf\303\251.go" "b/caf\303\251.go"`, `--- "a/caf\303\251.go"`, `+++ "b/caf\303\251.go"`), []string{"café.go"}},
+		{"quoted binary header", "diff --git \"a/t\\tab.png\" \"b/t\\tab.png\"\nBinary files differ\n", []string{"t\tab.png"}},
+		{"fileset operator characters", chunk("diff --git a/app/(group)/[id].tsx b/app/(group)/[id].tsx", "--- a/app/(group)/[id].tsx", "+++ b/app/(group)/[id].tsx"), []string{"app/(group)/[id].tsx"}},
+		{"added line that looks like a header", "diff --git a/m.md b/m.md\n--- a/m.md\n+++ b/m.md\n@@ -1 +1 @@\n-x\n+++ b/other.md\n", []string{"m.md"}},
+		{
+			"several files",
+			chunk("diff --git a/a.go b/a.go", "--- a/a.go", "+++ b/a.go") + "\n" +
+				chunk("diff --git a/b.go b/b.go", "--- a/b.go", "+++ b/b.go") + "\n",
+			[]string{"a.go", "b.go"},
+		},
+		{"empty", "", nil},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := splitGitDiffByFile(tt.in)
+			if len(got) != len(tt.want) {
+				t.Fatalf("got %d chunks %v, want %v", len(got), keysOf(got), tt.want)
+			}
+			for _, p := range tt.want {
+				if _, ok := got[p]; !ok {
+					t.Errorf("no chunk for %q; got %v", p, keysOf(got))
+				}
+			}
+		})
+	}
+}
+
+// Each file's chunk parses to the same hunks as diffing that file alone.
+func TestSplitGitDiffByFile_ChunksParseLikeSingleFileDiffs(t *testing.T) {
+	a := "diff --git a/a.go b/a.go\n--- a/a.go\n+++ b/a.go\n@@ -1,2 +1,2 @@\n ctx\n-a1\n+a2\n"
+	b := "diff --git a/b.go b/b.go\n--- a/b.go\n+++ b/b.go\n@@ -3 +3,2 @@\n-b1\n+b2\n+b3\n\\ No newline at end of file\n"
+	got := splitGitDiffByFile(a + b)
+	for path, single := range map[string]string{"a.go": a, "b.go": b} {
+		if want, have := ParseUnifiedDiff(single), ParseUnifiedDiff(got[path]); !reflect.DeepEqual(have, want) {
+			t.Errorf("%s: hunks from the split = %+v, want %+v", path, have, want)
+		}
+	}
+}
+
+func keysOf(m map[string]string) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
 }

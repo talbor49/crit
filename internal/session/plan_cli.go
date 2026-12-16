@@ -21,7 +21,7 @@ type planConfig struct {
 	name                        string
 	filePath                    string
 	stdinExpected               bool
-	port                        int
+	port                        config.PortRange
 	host                        string
 	publicURL                   string
 	allowUnauthenticatedNetwork bool
@@ -33,8 +33,9 @@ type planConfig struct {
 func resolvePlanConfig(args []string) planConfig {
 	fs := flag.NewFlagSet("plan", flag.ExitOnError)
 	name := fs.String("name", "", "Plan name/slug for session identification")
-	port := fs.Int("port", 0, "Port to listen on")
-	fs.IntVar(port, "p", 0, "Port (shorthand)")
+	var port config.PortRange
+	fs.Var(&port, "port", "Port or port range (first-last) to listen on")
+	fs.Var(&port, "p", "Port or port range (shorthand)")
 	host := fs.String("host", "", "Host to listen on")
 	publicURL := fs.String("public-url", "", "Advertised base URL (overrides CRIT_PUBLIC_URL)")
 	allowUnauthNet := fs.Bool(config.AllowUnauthenticatedNetworkFlag, false, "Allow non-loopback listen or public_url without authentication")
@@ -54,7 +55,7 @@ func resolvePlanConfig(args []string) planConfig {
 
 	pc := planConfig{
 		name:                        *name,
-		port:                        *port,
+		port:                        port,
 		host:                        *host,
 		publicURL:                   *publicURL,
 		allowUnauthenticatedNetwork: *allowUnauthNet,
@@ -127,7 +128,7 @@ func RunPlan(args []string) error {
 
 	if pc.noWait {
 		cwd, _ := daemon.ResolvedCWD()
-		return savePlanWithoutReview(os.Stdout, os.Stderr, storageDir, slug, content, pc.quiet || config.LoadConfig(cwd).Quiet)
+		return savePlanWithoutReview(os.Stdout, os.Stderr, storageDir, slug, content, pc.quiet || config.LoadProjectConfig(cwd).Quiet)
 	}
 
 	go backgroundCleanup()
@@ -141,7 +142,7 @@ func RunPlan(args []string) error {
 	cwd, _ := daemon.ResolvedCWD()
 	key := PlanSessionKey(cwd, slug)
 	currentPath := filepath.Join(storageDir, "current.md")
-	cfg := config.LoadConfig(cwd)
+	cfg := config.LoadProjectConfig(cwd)
 	noOpenResolved := pc.noOpen || cfg.NoOpen
 	quiet := pc.quiet || cfg.Quiet
 	if !quiet {
@@ -162,11 +163,11 @@ func RunPlan(args []string) error {
 	}
 
 	if weStartedDaemon {
-		installDaemonSignalHandler(entry.PID)
+		installDaemonSignalHandler(entry)
 	}
 
 	approved := daemon.RunReviewClient(entry, key, quiet)
-	stopDaemonOnApproval(approved, entry, key, config.LoadConfig(cwd).CleanupOnApproveEnabled())
+	stopDaemonOnApproval(approved, entry, key, config.LoadProjectConfig(cwd).CleanupOnApproveEnabled())
 	return nil
 }
 
@@ -207,10 +208,12 @@ func resolveHookSlug(sessionID string, content []byte) string {
 			return existing
 		}
 		slug := ResolveSlug(content)
-		if err := SavePlanSlug(sessionID, slug); err != nil {
+		pinned, err := SavePlanSlug(sessionID, slug)
+		if err != nil {
 			fmt.Fprintf(os.Stderr, "crit plan-hook: warning: could not save slug mapping: %v\n", err)
+			return slug + "-" + sessionSlugSuffix(sessionID)
 		}
-		return slug
+		return pinned
 	}
 	return ResolveSlug(content)
 }
@@ -285,14 +288,14 @@ func emitCodexStopDecision(approved bool, prompt string) {
 }
 
 var runCodexPlanReviewHook = func(sessionID string, content []byte) {
-	runPlanReviewHook("crit plan-hook --mode codex", sessionID, content, emitCodexStopDecision)
+	runPlanReviewHook("crit plan-hook --mode codex", "codex", sessionID, content, emitCodexStopDecision)
 }
 
 var runClaudePlanReviewHook = func(sessionID string, content []byte, emitDecision func(bool, string)) {
-	runPlanReviewHook("crit plan-hook", sessionID, content, emitDecision)
+	runPlanReviewHook("crit plan-hook", "plan_mode", sessionID, content, emitDecision)
 }
 
-func runPlanReviewHook(logPrefix, sessionID string, content []byte, emitDecision func(bool, string)) {
+func runPlanReviewHook(logPrefix, planHook, sessionID string, content []byte, emitDecision func(bool, string)) {
 	slug := resolveHookSlug(sessionID, content)
 
 	storageDir, err := PlanStorageDir(slug)
@@ -311,7 +314,7 @@ func runPlanReviewHook(logPrefix, sessionID string, content []byte, emitDecision
 	fmt.Fprintf(os.Stderr, "%s: plan '%s' saved as v%03d\n", logPrefix, slug, ver)
 
 	cwd, _ := daemon.ResolvedCWD()
-	cfg := config.LoadConfig(cwd)
+	cfg := config.LoadProjectConfig(cwd)
 	key := PlanSessionKey(cwd, slug)
 	currentPath := filepath.Join(storageDir, "current.md")
 	daemonArgs := BuildPlanDaemonArgs(currentPath, storageDir, slug, PlanDaemonFlags{
@@ -339,10 +342,10 @@ func runPlanReviewHook(logPrefix, sessionID string, content []byte, emitDecision
 	}
 
 	if weStartedDaemon {
-		installDaemonSignalHandler(entry.PID)
+		installDaemonSignalHandler(entry)
 	}
 
-	approved, prompt := daemon.RunReviewClientRaw(entry, key)
+	approved, prompt := daemon.RunReviewClientRaw(entry, key, planHook)
 	stopDaemonOnApproval(approved, entry, key, cfg.CleanupOnApproveEnabled())
 	emitDecision(approved, prompt)
 }
@@ -387,7 +390,7 @@ func RunPlanHook() error {
 			cwd, _ := daemon.ResolvedCWD()
 			// Resolve at approval time because a plan review can stay open for
 			// hours and the user may update their global preference meanwhile.
-			planApproveMode = config.LoadConfig(cwd).PlanApproveMode
+			planApproveMode = config.LoadProjectConfig(cwd).PlanApproveMode
 		}
 		emitHookDecision(approved, prompt, event.ToolInput, planApproveMode)
 	}

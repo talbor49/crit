@@ -190,15 +190,9 @@ func (j *JJVCS) FileDiffUnified(path, baseRef, dir string, ignoreWhitespace bool
 }
 
 func (j *JJVCS) FileDiffUnifiedCtx(ctx context.Context, path, baseRef, dir string, ignoreWhitespace bool) ([]DiffHunk, error) {
-	args := jjDiffArgs(ignoreWhitespace)
-	if strings.TrimSpace(baseRef) == "" {
-		args = append(args, "-r", "@")
-	} else {
-		base, err := ResolveJJRevisionToCommitID(dir, baseRef)
-		if err != nil {
-			return nil, err
-		}
-		args = append(args, "--from", jjCommitRevset(base), "--to", "@")
+	args, err := jjDiffToWorkingCopyArgs(baseRef, dir, ignoreWhitespace)
+	if err != nil {
+		return nil, err
 	}
 	args = append(args, "--", jjFileset(path))
 	out, err := jjCommandInDirCtx(ctx, dir, args...)
@@ -206,6 +200,63 @@ func (j *JJVCS) FileDiffUnifiedCtx(ctx context.Context, path, baseRef, dir strin
 		return nil, err
 	}
 	return ParseUnifiedDiff(out), nil
+}
+
+// jjBatchDiffMaxPaths caps the filesets passed to one jj diff, keeping the
+// command line well under Windows' 32K-character limit.
+const jjBatchDiffMaxPaths = 100
+
+var _ BatchFileDiffer = (*JJVCS)(nil)
+
+// FileDiffsUnifiedCtx implements vcs.BatchFileDiffer: it diffs paths against
+// baseRef with one jj command instead of one per path. Every jj command
+// snapshots the working copy first, which costs most of a second on a large
+// repo, and session start diffs up to 25 files.
+func (j *JJVCS) FileDiffsUnifiedCtx(ctx context.Context, paths []string, baseRef, dir string, ignoreWhitespace bool) (map[string][]DiffHunk, error) {
+	result := make(map[string][]DiffHunk, len(paths))
+	if len(paths) == 0 {
+		return result, nil
+	}
+	rangeArgs, err := jjDiffToWorkingCopyArgs(baseRef, dir, ignoreWhitespace)
+	if err != nil {
+		return nil, err
+	}
+	for start := 0; start < len(paths); start += jjBatchDiffMaxPaths {
+		batch := paths[start:min(start+jjBatchDiffMaxPaths, len(paths))]
+		args := append(append([]string{}, rangeArgs...), "--")
+		for _, p := range batch {
+			args = append(args, jjFileset(p))
+		}
+		out, err := jjCommandInDirCtx(ctx, dir, args...)
+		if err != nil {
+			// Keep the groups already diffed: callers diff the missing
+			// paths one at a time.
+			return result, err
+		}
+		chunks := splitGitDiffByFile(out)
+		for _, p := range batch {
+			// jj prints repo paths with "/" in git-format output.
+			if chunk, ok := chunks[filepath.ToSlash(p)]; ok {
+				result[p] = ParseUnifiedDiff(chunk)
+			}
+		}
+	}
+	return result, nil
+}
+
+// jjDiffToWorkingCopyArgs returns the jj diff arguments, up to the filesets,
+// that diff the working-copy commit against baseRef (or against its parent
+// when baseRef is empty).
+func jjDiffToWorkingCopyArgs(baseRef, dir string, ignoreWhitespace bool) ([]string, error) {
+	args := jjDiffArgs(ignoreWhitespace)
+	if strings.TrimSpace(baseRef) == "" {
+		return append(args, "-r", "@"), nil
+	}
+	base, err := ResolveJJRevisionToCommitID(dir, baseRef)
+	if err != nil {
+		return nil, err
+	}
+	return append(args, "--from", jjCommitRevset(base), "--to", "@"), nil
 }
 
 func (j *JJVCS) FileDiffScoped(path, scope, baseRef, dir string, ignoreWhitespace bool) ([]DiffHunk, error) {
@@ -501,6 +552,9 @@ func ResolveJJRevisionToCommitID(dir, ref string) (string, error) {
 	if ref == "" {
 		return "", fmt.Errorf("empty JJ revision")
 	}
+	if isKnownJJCommitID(dir, ref) {
+		return ref, nil
+	}
 	if looksLikeHexPrefix(ref) {
 		if sha, err := jjCommitIDForRevset(dir, jjCommitRevset(ref)); err == nil && sha != "" {
 			return sha, nil
@@ -529,7 +583,37 @@ func jjCommitIDForRevset(dir, revset string) (string, error) {
 	if len(ids) == 0 {
 		return "", fmt.Errorf("JJ revset %q resolved to no commits", revset)
 	}
-	return strings.TrimSpace(ids[0]), nil
+	id := strings.TrimSpace(ids[0])
+	rememberJJCommitID(dir, id)
+	return id, nil
+}
+
+// jjKnownCommitIDs holds full commit ids that jj has printed, keyed by
+// directory and id. Resolving one of them again always yields itself, so
+// ResolveJJRevisionToCommitID returns it without running jj. Each jj command
+// snapshots the working copy first, which costs most of a second on a large
+// repo, and session start resolves the same base commit once per changed
+// file. Only exact ids jj printed are recorded, never revsets such as @ or
+// trunk() whose target can move.
+var jjKnownCommitIDs sync.Map
+
+func jjKnownCommitKey(dir, id string) string {
+	if dir == "" {
+		dir, _ = os.Getwd()
+	}
+	return filepath.Clean(dir) + "\x00" + id
+}
+
+func rememberJJCommitID(dir, id string) {
+	if id == "" {
+		return
+	}
+	jjKnownCommitIDs.Store(jjKnownCommitKey(dir, id), struct{}{})
+}
+
+func isKnownJJCommitID(dir, id string) bool {
+	_, ok := jjKnownCommitIDs.Load(jjKnownCommitKey(dir, id))
+	return ok
 }
 
 func JJMergeBase(dir, headRef, baseSHA string) (string, error) {

@@ -2,6 +2,7 @@ package gitlab
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 
@@ -180,12 +181,11 @@ func TestProviderHelpers(t *testing.T) {
 	(Provider{}).Invalidate(forge.ChangeID{Number: 1})
 }
 
-func TestProviderPullAndPushValidateCompatibilityArgs(t *testing.T) {
-	p := Provider{Host: "gitlab.example"}
-	if _, err := p.Pull(context.Background(), forge.PullRequest{Args: []string{"1", "2"}}); err == nil {
-		t.Fatal("Pull unexpectedly accepted duplicate change specs")
+func TestViewedIsRejectedOnGitLab(t *testing.T) {
+	if _, err := (Provider{}).Push(context.Background(), forge.PushRequest{Viewed: true}); !errors.Is(err, errViewedUnsupported) {
+		t.Fatalf("push: %v", err)
 	}
-	if _, err := p.Push(context.Background(), forge.PushRequest{Args: []string{"--event", "invalid", "1"}}); err == nil {
-		t.Fatal("Push unexpectedly accepted invalid event")
+	if _, err := (Provider{}).Pull(context.Background(), forge.PullRequest{Viewed: true}); !errors.Is(err, errViewedUnsupported) {
+		t.Fatalf("pull: %v", err)
 	}
 }

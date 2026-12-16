@@ -663,15 +663,14 @@ function makeAutoCloseSandbox(fetchImpl) {
     closed: false,
     close: () => { win.closeCalls = (win.closeCalls || 0) + 1; },
     closeCalls: 0,
+    isSecureContext: true,
   };
   win.navigator = { clipboard: { writeText: async () => {} } };
   const fn = new Function(
-    'window', 'document', 'setTimeout', 'clearTimeout',
+    'window', 'document', 'setTimeout', 'clearTimeout', 'navigator', 'fetch',
     src + '\nreturn window;',
   );
-  fn(win, doc, fakeSetTimeout, fakeClearTimeout);
-  globalThis.fetch = fetchImpl;
-  globalThis.navigator = win.navigator;
+  fn(win, doc, fakeSetTimeout, fakeClearTimeout, win.navigator, fetchImpl);
   return {
     shared: win.crit.shared,
     win,
@@ -764,6 +763,68 @@ test('scheduleAutoClose: announcement says "1 second", not "1 seconds"', () => {
     els.copyStatusEl.textContent,
     'Approved. This tab closes in 1 second. Press Cancel to stay.',
   );
+});
+
+test('runFinishReview: a broken prompt opens the error dialog and can be retried', async () => {
+  let broken = true;
+  const { shared: s, doc, els, win } = makeAutoCloseSandbox(async (url) => {
+    assert.equal(url, '/api/finish');
+    return broken
+      ? { ok: false, status: 422, json: async () => ({ hook: 'on_finish_unresolved', source: 'global:inline', error: 'unknown field' }) }
+      : { ok: true, json: async () => ({ approved: false, prompt: 'Fixed prompt' }) };
+  });
+  const getById = doc.getElementById;
+  const message = doc.createElement('p');
+  let opened = false;
+  doc.getElementById = (id) => {
+    if (id === 'finishErrorDialog') return { showModal: () => { opened = true; } };
+    if (id === 'finishErrorMessage') return message;
+    return getById(id);
+  };
+  doc.cookie = 'crit-settings=' + encodeURIComponent(JSON.stringify({ copyPromptOnFinish: true }));
+  let clipboard = '';
+  win.navigator.clipboard.writeText = async (value) => { clipboard = value; };
+  let waiting = false;
+  const opts = { onWaiting: () => { waiting = true; }, onError: (err) => { throw err; } };
+  assert.equal(await s.runFinishReview(opts), null);
+  assert.equal(opened, true);
+  assert.equal(message.textContent, 'on_finish_unresolved (global:inline): unknown field');
+  assert.equal(waiting, false);
+  assert.equal(clipboard, '');
+
+  broken = false;
+  assert.equal((await s.runFinishReview(opts)).prompt, 'Fixed prompt');
+  assert.equal(els.promptEl.textContent, 'Fixed prompt');
+  assert.equal(clipboard, 'Fixed prompt');
+  assert.equal(waiting, true);
+});
+
+test('runFinishReview: does not copy the prompt by default', async () => {
+  for (const approved of [false, true]) {
+    const { shared: s, win } = makeAutoCloseSandbox(async () => ({
+      ok: true, json: async () => ({ approved, prompt: 'Some prompt', close_on_approve_after_ms: 0 }),
+    }));
+    let writes = 0;
+    win.navigator.clipboard.writeText = async () => { writes++; };
+    assert.equal((await s.runFinishReview({})).prompt, 'Some prompt');
+    assert.equal(writes, 0, 'approved=' + approved);
+  }
+});
+
+test('runFinishReview: copies the prompt when copyPromptOnFinish is on', async () => {
+  const { shared: s, doc, win } = makeAutoCloseSandbox(async () => ({
+    ok: true, json: async () => ({ approved: false, prompt: 'Some prompt' }),
+  }));
+  doc.cookie = 'crit-settings=' + encodeURIComponent(JSON.stringify({ copyPromptOnFinish: true }));
+  let clipboard = '';
+  win.navigator.clipboard.writeText = async (value) => { clipboard = value; };
+  await s.runFinishReview({});
+  assert.equal(clipboard, 'Some prompt');
+
+  doc.cookie = 'crit-settings=' + encodeURIComponent(JSON.stringify({ copyPromptOnFinish: false }));
+  clipboard = '';
+  await s.runFinishReview({});
+  assert.equal(clipboard, '');
 });
 
 test('runFinishReview: approved + close_on_approve_after_ms set schedules the countdown and eventual close', async () => {
@@ -1308,4 +1369,65 @@ test('runFinishReview does not POST /api/finish when the server stops during the
   });
   assert.equal(result, null);
   assert.equal(fetched, false);
+});
+
+// ----- copyText: clipboard with an execCommand fallback -----
+// A plain-http host (crit --host 100.x.y.z) is not a secure context, so
+// navigator.clipboard is missing there and copyText falls back to a hidden
+// textarea + execCommand('copy').
+function makeCopySandbox({ secure, clipboard, execResult = true }) {
+  const copied = [];
+  const appended = [];
+  let focused = false;
+  const previous = { focus: () => { focused = true; } };
+  const doc = {
+    cookie: '',
+    activeElement: previous,
+    body: { appendChild: (el) => { appended.push(el); } },
+    createElement: (tag) => {
+      const el = {
+        tagName: tag.toUpperCase(), value: '', style: {}, removed: false,
+        setAttribute() {},
+        select() { doc._selected = el; },
+        remove() { el.removed = true; },
+      };
+      return el;
+    },
+    execCommand: (cmd) => {
+      if (cmd === 'copy' && execResult) copied.push(doc._selected.value);
+      return execResult;
+    },
+  };
+  const win = { isSecureContext: secure, navigator: clipboard ? { clipboard } : {} };
+  new Function('window', 'document', src)(win, doc);
+  return { shared: win.crit.shared, copied, appended, wasFocused: () => focused };
+}
+
+test('copyText uses navigator.clipboard in a secure context', async () => {
+  const written = [];
+  const sb = makeCopySandbox({ secure: true, clipboard: { writeText: async (t) => { written.push(t); } } });
+  await sb.shared.copyText('hello');
+  assert.deepEqual(written, ['hello']);
+  assert.deepEqual(sb.copied, []);
+});
+
+test('copyText falls back to execCommand on a plain-http host', async () => {
+  const sb = makeCopySandbox({ secure: false, clipboard: null });
+  await sb.shared.copyText('http link');
+  assert.deepEqual(sb.copied, ['http link']);
+  assert.equal(sb.appended.length, 1);
+  assert.equal(sb.appended[0].removed, true, 'the textarea is removed');
+  assert.equal(sb.wasFocused(), true, 'focus goes back to where it was');
+});
+
+test('copyText falls back to execCommand when the clipboard API refuses', async () => {
+  const sb = makeCopySandbox({ secure: true, clipboard: { writeText: async () => { throw new Error('denied'); } } });
+  await sb.shared.copyText('fallback');
+  assert.deepEqual(sb.copied, ['fallback']);
+});
+
+test('copyText rejects when nothing could be copied', async () => {
+  const sb = makeCopySandbox({ secure: false, clipboard: null, execResult: false });
+  await assert.rejects(sb.shared.copyText('nope'), /copy failed/);
+  assert.equal(sb.appended[0].removed, true);
 });

@@ -38,12 +38,18 @@ func RunCleanup(args []string) error {
 		}
 	}
 
-	revDir, err := daemon.ReviewsDir()
+	// Every state root, so reviews left in another layout (a partial move to
+	// the XDG folder, or a process that saw a different XDG_STATE_HOME) are
+	// listed too. The prompt below shows each path before anything goes.
+	revDirs, err := daemon.AllReviewsDirs()
 	if err != nil {
 		return err
 	}
 
-	stale := findStaleReviews(revDir, days)
+	var stale []staleReview
+	for _, revDir := range revDirs {
+		stale = append(stale, findStaleReviews(revDir, days)...)
+	}
 	if len(stale) == 0 {
 		fmt.Println("No stale review files found.")
 		return nil
@@ -68,21 +74,6 @@ func RunCleanup(args []string) error {
 	deleted := deleteStaleReviews(stale)
 	fmt.Printf("Deleted %d review file%s.\n", deleted, clicmd.Plural(deleted))
 	return nil
-}
-
-func removeStaleReviewPath(path string) bool {
-	info, err := os.Stat(path)
-	if err != nil {
-		return false
-	}
-	if info.IsDir() {
-		return os.RemoveAll(path) == nil
-	}
-	if err := os.Remove(path); err != nil {
-		return false
-	}
-	_ = os.Remove(path + ".snapshots.json")
-	return true
 }
 
 type staleReview struct {
@@ -223,26 +214,12 @@ func checkStaleReviewFolder(revDir string, de os.DirEntry, key string, cutoff ti
 	}, true
 }
 
+// buildActiveSessionSet returns the keys of the daemons running in any state
+// root.
 func buildActiveSessionSet() map[string]bool {
-	sessDir, _ := daemon.SessionsDir()
 	active := make(map[string]bool)
-	sessEntries, err := os.ReadDir(sessDir)
-	if err != nil {
-		return active
-	}
-	for _, se := range sessEntries {
-		if !strings.HasSuffix(se.Name(), ".json") {
-			continue
-		}
-		key := strings.TrimSuffix(se.Name(), ".json")
-		data, err := os.ReadFile(filepath.Join(sessDir, se.Name()))
-		if err != nil {
-			continue
-		}
-		var entry daemon.SessionEntry
-		if json.Unmarshal(data, &entry) == nil && daemon.IsDaemonAlive(entry) {
-			active[key] = true
-		}
+	for _, l := range daemon.ListAllSessions() {
+		active[l.Key] = true
 	}
 	return active
 }
@@ -287,7 +264,6 @@ func checkStaleReview(revDir string, de os.DirEntry, key string, cutoff time.Tim
 }
 
 func deleteStaleReviews(stale []staleReview) int {
-	sessDir, _ := daemon.SessionsDir()
 	deleted := 0
 	for _, s := range stale {
 		if !session.RemoveStaleReviewPath(s.path) {
@@ -295,11 +271,7 @@ func deleteStaleReviews(stale []staleReview) int {
 			continue
 		}
 		deleted++
-		if sessDir != "" {
-			os.Remove(filepath.Join(sessDir, s.key+".json"))
-			os.Remove(filepath.Join(sessDir, s.key+".lock"))
-			os.Remove(filepath.Join(sessDir, s.key+".log"))
-		}
+		daemon.RemoveSessionFileEverywhere(s.key)
 	}
 	return deleted
 }
