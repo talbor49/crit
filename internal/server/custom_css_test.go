@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/tomasz-tomczyk/crit/internal/config"
 	"github.com/tomasz-tomczyk/crit/internal/testutil"
 )
 
@@ -124,5 +125,36 @@ func TestHandleConfig_CustomCSSExists(t *testing.T) {
 	}
 	if resp := getConfig(); resp["custom_css_exists"] != false {
 		t.Errorf("directory: exists=%v, want false", resp["custom_css_exists"])
+	}
+}
+
+// ui_settings is read from the global config on every /api/config, so a
+// palette a script pins reaches a review that is already running.
+func TestHandleConfig_UISettingsReadFresh(t *testing.T) {
+	s, _ := newTestServer(t)
+	customCSSHome(t)
+	path := config.GlobalConfigPath()
+	getConfig := func() map[string]any {
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, httptest.NewRequest("GET", "/api/config", nil))
+		var resp map[string]any
+		if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+			t.Fatal(err)
+		}
+		return resp
+	}
+
+	if _, ok := getConfig()["ui_settings"]; ok {
+		t.Error("no global config: ui_settings present")
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(`{"ui_settings":{"darkPalette":"nord"}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := getConfig()["ui_settings"].(map[string]any)
+	if got["darkPalette"] != "nord" {
+		t.Errorf("ui_settings = %v, want darkPalette nord", got)
 	}
 }

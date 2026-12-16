@@ -1331,6 +1331,15 @@
     configAuthor = configRes.author || '';
     agentEnabled = configRes.agent_cmd_enabled || false;
     agentName = configRes.agent_name || 'agent';
+    // Palettes and code font pinned in ~/.crit.config.json win over the cookie.
+    if (window.crit.shared.adoptConfigSettings(configRes.ui_settings)) {
+      applyCritPalette();
+      window.crit.shared.applyCodeFontFromCookie();
+      if (pierreWorkerController) {
+        const pool = await pierreWorkerPoolReady();
+        if (pool) await pool.setRenderOptions({ theme: pierreDisplayOptions().theme });
+      }
+    }
 
     // LSP hover / go-to-definition (Go files). Only wired when the server
     // reports gopls available + enabled; the module owns all its listeners.

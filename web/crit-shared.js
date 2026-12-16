@@ -127,6 +127,27 @@
     writeSettings(s);
   }
 
+  // ---- Settings pinned in the global config ----
+  // ~/.crit.config.json "ui_settings" pins these keys (a theme or font script
+  // sets them). The page copies them into the cookie on load, so they win
+  // over a pick in Settings and the next load starts with them. Returns
+  // whether any changed.
+  const PINNABLE_SETTINGS = ['darkPalette', 'lightPalette', 'codeFont'];
+  function adoptConfigSettings(pinned) {
+    if (!pinned || typeof pinned !== 'object') return false;
+    const s = readSettings();
+    let changed = false;
+    PINNABLE_SETTINGS.forEach(function (key) {
+      if (typeof pinned[key] !== 'string') return;
+      const value = key === 'codeFont' ? sanitizeCodeFont(pinned[key]) : pinned[key];
+      if (s[key] === value) return;
+      s[key] = value;
+      changed = true;
+    });
+    if (changed) writeSettings(s);
+    return changed;
+  }
+
   // ---- Code font ----
   // The `codeFont` setting overrides --crit-font-code, which code lines,
   // diff rows, and inline <code> resolve through. An empty value means "use
@@ -1328,6 +1349,7 @@
     setSetting,
     CODE_FONT_PRESETS,
     sanitizeCodeFont,
+    adoptConfigSettings,
     applyCodeFont,
     applyCodeFontFromCookie,
     setCodeFont,

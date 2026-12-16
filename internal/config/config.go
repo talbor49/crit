@@ -65,14 +65,19 @@ type Config struct {
 	// milliseconds after an Approve. Global-only (like open_cmd/agent_cmd) so
 	// a project repo cannot force tabs to close. Nil means disabled; the CLI
 	// treats negative values as disabled too (see CloseOnApproveAfterMsEnabled).
-	CloseOnApproveAfterMs *int              `json:"close_on_approve_after_ms,omitempty"`
-	VCS                   string            `json:"vcs,omitempty"`   // preferred VCS backend: "git", "sl", "jj"
-	Forge                 string            `json:"forge,omitempty"` // remote review provider: "auto", "github", "gitlab"
-	GitLabURL             string            `json:"gitlab_url,omitempty"`
-	LiveCookie            string            `json:"live_cookie,omitempty"`
-	LiveCookieFile        string            `json:"live_cookie_file,omitempty"`
-	LiveCDPURL            string            `json:"live_cdp_url,omitempty"`
-	Prompts               map[string]string `json:"prompts,omitempty"`
+	CloseOnApproveAfterMs *int `json:"close_on_approve_after_ms,omitempty"`
+	// UISettings pins review-page settings (darkPalette, lightPalette, codeFont)
+	// that the page copies into its settings cookie on load, so a script can
+	// restyle crit. Read from the global file only, so a repo cannot restyle
+	// the reviewer's crit.
+	UISettings     map[string]string `json:"ui_settings,omitempty"`
+	VCS            string            `json:"vcs,omitempty"`   // preferred VCS backend: "git", "sl", "jj"
+	Forge          string            `json:"forge,omitempty"` // remote review provider: "auto", "github", "gitlab"
+	GitLabURL      string            `json:"gitlab_url,omitempty"`
+	LiveCookie     string            `json:"live_cookie,omitempty"`
+	LiveCookieFile string            `json:"live_cookie_file,omitempty"`
+	LiveCDPURL     string            `json:"live_cdp_url,omitempty"`
+	Prompts        map[string]string `json:"prompts,omitempty"`
 	// Languages maps file patterns (MatchPattern syntax) to the language Crit
 	// reviews matching files as: "markdown" for a document view, "text" for
 	// no highlighting, or a Shiki grammar name. Global and project maps are

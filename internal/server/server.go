@@ -512,6 +512,13 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) { //nolint
 	if ms, enabled := s.cfg.CloseOnApproveAfterMsEnabled(); enabled {
 		resp["close_on_approve_after_ms"] = ms
 	}
+	// Read fresh on every page load, so a palette or font a script pins
+	// reaches reviews that are already running.
+	if path := config.GlobalConfigPath(); path != "" {
+		if global, _, err := config.LoadConfigFile(path); err == nil && len(global.UISettings) > 0 {
+			resp["ui_settings"] = global.UISettings
+		}
+	}
 
 	// Where the global config lives (XDG or legacy), for settings-panel hints.
 	resp["global_config_path"] = config.GlobalConfigDisplayPath()

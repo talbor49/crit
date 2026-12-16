@@ -51,6 +51,11 @@ Keys worth knowing:
       Auto-close the review tab this many milliseconds after an Approve.
       Global-only. Omit it, or use a negative value, to keep the tab open.
 
+  ui_settings <object>
+      Review-page settings the page adopts on every load, over its own
+      saved ones: darkPalette, lightPalette (palette ids from Settings) and
+      codeFont (a font-family list). Global-only.
+
   stale_review_days <int>
       Delete reviews untouched for this many days in the background sweep
       that runs when a review starts. Global-only. Defaults to 14.

@@ -1431,3 +1431,14 @@ test('copyText rejects when nothing could be copied', async () => {
   await assert.rejects(sb.shared.copyText('nope'), /copy failed/);
   assert.equal(sb.appended[0].removed, true);
 });
+
+test('adoptConfigSettings copies pinned palettes and code font into the cookie, once', () => {
+  sandbox.document.cookie = 'crit-settings=' + encodeURIComponent('{"theme":"system","darkPalette":"tokyo-night"}');
+  assert.equal(shared.adoptConfigSettings({ darkPalette: 'nord', codeFont: 'Iosevka, monospace', theme: 'light' }), true);
+  const saved = JSON.parse(shared.getCookie('crit-settings'));
+  assert.equal(saved.darkPalette, 'nord');
+  assert.equal(saved.codeFont, 'Iosevka, monospace');
+  assert.equal(saved.theme, 'system', 'only the pinnable keys are copied');
+  assert.equal(shared.adoptConfigSettings({ darkPalette: 'nord' }), false, 'unchanged values write nothing');
+  assert.equal(shared.adoptConfigSettings(undefined), false);
+});
