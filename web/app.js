@@ -5187,6 +5187,8 @@
       body: 'comment inline on the github PR for me as a separate comment',
       title: 'Ask the agent to post this inline on the PR, as its own comment',
     },
+    { label: 'Forget', body: 'forget about it', title: 'Comment "forget about it" and submit: drop this one' },
+    { label: 'Approve', body: 'approve', title: 'Comment "approve" and submit' },
   ];
 
   // ===== Comment Templates =====
